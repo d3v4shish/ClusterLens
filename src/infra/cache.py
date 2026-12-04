@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import shutil
 import sqlite3
 from collections import OrderedDict
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from .settings import get_settings
+from .performance import active_resource_budgets
 
 
 LOGGER = logging.getLogger(__name__)
@@ -30,8 +32,11 @@ class CacheService:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA temp_store=MEMORY")
             return conn
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
             conn.close()
+            code = getattr(exc, "sqlite_errorcode", None)
+            if code is None or code & 0xff not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+                raise
             self._reset_corrupt_db(db_path)
             conn = sqlite3.connect(db_path)
             conn.execute("PRAGMA journal_mode=WAL")
@@ -148,6 +153,26 @@ class CacheService:
     def put_embeddings_many(self, rows: list[tuple[str, str, str, np.ndarray]]) -> None:
         if not rows:
             return
+        budget_mib = int(os.environ.get("CLUSTERLENS_WORKER_EMBEDDING_MIB", "0")) or active_resource_budgets().embedding_mib
+        if budget_mib:
+            database = Path(self.settings.embedding_cache_db)
+            used = 0
+            for path in (database, database.with_name(database.name + "-wal")):
+                try:
+                    used += path.stat().st_size
+                except FileNotFoundError:
+                    continue
+            pending = sum(int(np.asarray(row[3]).size) * 4 + 512 for row in rows)
+            if used + pending >= budget_mib * 1024**2:
+                raise ValueError(
+                    "Grouping paused because the embedding cache reached its configured budget. "
+                    "Increase the grouping checkpoint cache budget in Performance, then run Group photos again."
+                )
+            if shutil.disk_usage(database.parent).free < pending + 64 * 1024:
+                raise ValueError(
+                    "Grouping paused because the embedding cache drive is low on free space. "
+                    "Free disk space, then run Group photos again to reuse completed work."
+                )
         payload = []
         for cache_key, image_path, model_name, vector in rows:
             normalized = np.asarray(vector, dtype=np.float32).reshape(-1)

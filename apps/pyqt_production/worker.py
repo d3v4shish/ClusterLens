@@ -262,6 +262,7 @@ def _run_cluster_request(request: ProductionClusterRequest, *, runtime: Persiste
                 directory=request.directory,
                 embedding_models=list(request.embedding_models),
                 num_clusters=int(request.num_clusters),
+                automatic_grouping=request.automatic_grouping,
                 clustering_backends=list(request.clustering_backends),
                 recursive=bool(request.recursive),
                 similarity_mode=request.similarity_mode,

@@ -316,6 +316,7 @@ class GalleryPane(QWidget):
     paths_removed = pyqtSignal(list)
     paths_renamed = pyqtSignal(list)
     metadata_changed = pyqtSignal(list)
+    recoverable_operation_completed = pyqtSignal(str)
     visible_paths_changed = pyqtSignal(list)
     empty_select_folder_requested = pyqtSignal()
     empty_run_requested = pyqtSignal()
@@ -369,6 +370,7 @@ class GalleryPane(QWidget):
         self.face_reset_draft_callback = None
         self.face_auto_clean_callback = None
         self.action_target_provider = None
+        self._action_target_override: SelectionTarget | None = None
         self.context_menu_action_provider = None
         self.metadata_service = None
         self.image_tag_service = None
@@ -876,6 +878,9 @@ class GalleryPane(QWidget):
         failures = list(getattr(result, "failures", []))
         summary = self._summarize_action_result(result, verb=verb, target_label=target_label, changed_label=changed_label)
         self.status_label.setText(summary.splitlines()[0] if summary else title)
+        operation_id = getattr(result, "operation_id", "")
+        if operation_id and getattr(result, "changed_paths", ()) and getattr(result, "operation", "") in {"delete_to_trash", "move", "rename"}:
+            self.recoverable_operation_completed.emit(operation_id)
         if failures:
             errorBox(f"{title} completed with errors", summary)
         else:
@@ -1168,6 +1173,16 @@ class GalleryPane(QWidget):
             self.status_label.setText("Sidecar export cancelled.")
             return
         paths = target.as_list()
+        if not self._confirm_write_operation(
+            "Export metadata sidecars?",
+            "Export XMP sidecars",
+            target,
+            paths,
+            destination=output_dir,
+            recoverability="Sidecars are separate files; source photos and embedded metadata are unchanged. Existing sidecars are updated while retaining photo edits.",
+        ):
+            self.status_label.setText("Sidecar export cancelled. No files were changed.")
+            return
 
         def _run(progress, cancel_check):
             _ = cancel_check
@@ -1204,6 +1219,19 @@ class GalleryPane(QWidget):
         )
         if not sidecar_paths:
             self.status_label.setText("Sidecar import cancelled.")
+            return
+        listed = [str(path) for path in sidecar_paths]
+        shown = listed[:12]
+        detail = "\n".join(shown)
+        if len(listed) > len(shown):
+            detail += f"\n… and {len(listed) - len(shown)} more sidecar file(s)"
+        if not confirmBox(
+            "Import selected metadata sidecars?",
+            f"Sidecar files: {len(listed)}\n\n{detail}\n\n"
+            "Imported tags are added to the local tag database. Source photos and embedded metadata are unchanged. Continue?",
+            parent=self,
+        ):
+            self.status_label.setText("Sidecar import cancelled. No metadata was changed.")
             return
 
         def _run(progress, cancel_check):
@@ -1503,6 +1531,9 @@ class GalleryPane(QWidget):
         lines.extend(["", f"Recovery: {recoverability}", "", "Continue?"])
         return bool(confirmBox(title, "\n".join(lines), parent=self))
 
+    def set_thumbnail_memory_limits(self, *, cache_bytes: int | None, source_pixels: int | None) -> None:
+        self.thumbnail_service.set_memory_limits(cache_bytes=cache_bytes, source_pixels=source_pixels)
+
     def clear_memory_caches(self, *, reload_visible: bool = True) -> None:
         if self._shutting_down:
             return
@@ -1601,6 +1632,23 @@ class GalleryPane(QWidget):
         self.action_target_provider = provider
         self.refresh_selection_target_hint()
 
+    def run_action_for_target(self, target: SelectionTarget, callback) -> None:
+        """Invoke a Gallery action against one caller-resolved immutable target.
+
+        The override only lasts until the callback captures its target. This
+        lets an embedded workspace route batch actions through Gallery's
+        existing dialogs and jobs without accidentally falling back to a
+        stale gallery selection.
+        """
+        if not isinstance(target, SelectionTarget) or not target.paths or not callable(callback):
+            return
+        previous = self._action_target_override
+        self._action_target_override = target
+        try:
+            callback()
+        finally:
+            self._action_target_override = previous
+
     def set_context_menu_action_provider(self, provider) -> None:
         """Set an optional provider for workspace-specific right-click actions."""
 
@@ -1666,6 +1714,8 @@ class GalleryPane(QWidget):
             widget.setEnabled(bool(has_target and (not requires_explicit or explicit_count > 0) and not (mutation and self.read_only_mode)))
 
     def _selection_for_actions(self) -> SelectionTarget | None:
+        if self._action_target_override is not None:
+            return self._action_target_override
         checked = tuple(self.model.checked_paths())
         if checked:
             return SelectionTarget(paths=checked, kind="selected_images", label=f"Selected photos ({len(checked)})")
@@ -1761,6 +1811,53 @@ class GalleryPane(QWidget):
         if index.isValid():
             self._open_inspector(index, allow_face_edit=allow_face_edit)
 
+    def open_photos(
+        self,
+        paths: list[str] | tuple[str, ...],
+        context_provider=None,
+        *,
+        focus_path: str = "",
+        allow_face_edit: bool | None = None,
+    ) -> None:
+        """Open an exact photo set in the shared Inspector without changing workspace state.
+
+        ``context_provider`` supplies source-specific face or tag context for
+        each path. The source workspace and its current selection remain
+        mounted while the modal Inspector is open.
+        """
+
+        image_paths = list(dict.fromkeys(str(path) for path in paths if str(path or "").strip()))
+        if not image_paths:
+            return
+        focus = str(focus_path or "")
+        start_index = image_paths.index(focus) if focus in image_paths else 0
+        provider = context_provider if callable(context_provider) else self._inspector_context_for_path
+        edit_enabled = bool(not self.read_only_mode and (allow_face_edit is True or allow_face_edit is None))
+        dialog = PhotoInspectorDialog(
+            image_path=None,
+            image_paths=image_paths,
+            start_index=start_index,
+            context={"metrics_by_backend": self.metrics_context},
+            context_provider=provider,
+            metadata_service=self.metadata_service,
+            display_mode=self.inspector_display_mode,
+            face_service=self._active_face_edit_service(),
+            allow_face_edit=edit_enabled,
+            face_draft_provider=self.face_draft_provider,
+            face_draft_updated_callback=self.face_draft_updated_callback,
+            face_edit_saved_callback=self.face_edit_saved_callback,
+            face_auto_clean_callback=self.face_auto_clean_callback,
+            allow_metadata_edit=not self.read_only_mode,
+            allow_file_rename=not self.read_only_mode,
+            rename_current_callback=self._rename_from_inspector,
+            job_manager=self.job_manager,
+            work_coordinator=self.work_coordinator,
+            source_pixel_limit=self.thumbnail_service.source_pixel_limit,
+            parent=self,
+        )
+        dialog.metadata_changed.connect(self.metadata_changed)
+        dialog.exec()
+
     def _rename_from_inspector(self, image_path: str) -> None:
         path = str(image_path or "").strip()
         if not path:
@@ -1801,8 +1898,10 @@ class GalleryPane(QWidget):
             rename_current_callback=self._rename_from_inspector,
             job_manager=self.job_manager,
             work_coordinator=self.work_coordinator,
+            source_pixel_limit=self.thumbnail_service.source_pixel_limit,
             parent=self,
         )
+        dialog.metadata_changed.connect(self.metadata_changed)
         dialog.exec()
 
     def eventFilter(self, watched, event):

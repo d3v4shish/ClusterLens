@@ -177,6 +177,7 @@ class NameHoverPreviewPopup(QFrame):
 class NamesPane(QWidget):
     """Global browser and bounded editor for durable saved face labels."""
 
+    manage_person_requested = pyqtSignal(str)
     face_labels_changed = pyqtSignal()
     open_in_gallery_requested = pyqtSignal(list, str)
     open_similar_faces_in_gallery_requested = pyqtSignal(list, str, dict)
@@ -249,9 +250,9 @@ class NamesPane(QWidget):
         self.refresh_button.setToolTip("Reload durable saved names and their photo counts from the global face database.")
         apply_icon(self.refresh_button, "retry")
         self.refresh_button.clicked.connect(self.refresh_names)
-        self.open_in_gallery_button = QPushButton("Photos")
+        self.open_in_gallery_button = QPushButton("Open photos")
         self.open_in_gallery_button.setToolTip(
-            "Open the active name's exact labeled photos as the current photo set. This does not search similar faces."
+            "View the active name's exact labeled photos in the shared photo viewer without leaving People."
         )
         self.open_in_gallery_button.setAccessibleName("Open named photos")
         self.open_in_gallery_button.clicked.connect(self._open_named_photos_in_gallery)
@@ -272,6 +273,10 @@ class NamesPane(QWidget):
         self.deep_find_similar_button.clicked.connect(self._deep_find_similar_faces)
         self.deep_find_similar_button.setEnabled(False)
         apply_icon(self.deep_find_similar_button, "similar")
+        self.manage_person_button = QPushButton("Manage identity")
+        self.manage_person_button.setToolTip("Open the selected saved identity in People → Manage.")
+        self.manage_person_button.setEnabled(False)
+        self.manage_person_button.clicked.connect(self._request_manage_selected_person)
         title_row.addWidget(title)
         title_row.addWidget(self.help_button)
         self.scope_combo = QComboBox(self)
@@ -285,6 +290,7 @@ class NamesPane(QWidget):
         title_row.addWidget(self.open_in_gallery_button)
         title_row.addWidget(self.find_similar_button)
         title_row.addWidget(self.deep_find_similar_button)
+        title_row.addWidget(self.manage_person_button)
         title_row.addWidget(self.refresh_button)
         layout.addLayout(title_row)
 
@@ -351,8 +357,8 @@ class NamesPane(QWidget):
         self.gallery.setObjectName("namesWorkspaceGallery")
         self.gallery.set_action_bar_visible(False)
         self.gallery.set_empty_state(
-            "Choose a saved name",
-            "Select a name in the sidebar to show photos with a durable face label.",
+            "Choose a person",
+            "Select someone on the left to see their photos.",
             show_select_folder=False,
             show_run=False,
         )
@@ -375,12 +381,12 @@ class NamesPane(QWidget):
         self.show_named_photos_button = QPushButton("Show Named Photos")
         self.show_named_photos_button.setToolTip("Return to the selected name's exact durable labeled-photo list.")
         self.show_named_photos_button.clicked.connect(self._show_named_photos)
-        self.open_selected_similar_face_button = QPushButton("Open Selected Photo")
-        self.open_selected_similar_face_button.setToolTip("Open the selected matching face's photo with its face-region context.")
+        self.open_selected_similar_face_button = QPushButton("Open photo")
+        self.open_selected_similar_face_button.setToolTip("View the selected matching face's photo with its face-region context.")
         self.open_selected_similar_face_button.setEnabled(False)
         self.open_selected_similar_face_button.clicked.connect(self._open_selected_similar_face_in_gallery)
-        self.open_similar_faces_button = QPushButton("Open Match Photos")
-        self.open_similar_faces_button.setToolTip("Open every photo with a matching face as the current photo set.")
+        self.open_similar_faces_button = QPushButton("Open photos")
+        self.open_similar_faces_button.setToolTip("View every photo with a matching face in the shared photo viewer without leaving People.")
         self.open_similar_faces_button.setEnabled(False)
         self.open_similar_faces_button.clicked.connect(self._open_similar_faces_in_gallery)
         self.select_all_deep_faces_button = QPushButton("Select All Unlabelled")
@@ -583,6 +589,7 @@ class NamesPane(QWidget):
             row = 0
         if row < 0:
             self._selected_name = ""
+            self.manage_person_button.setEnabled(False)
             self.find_similar_button.setEnabled(False)
             self._clear_similar_face_results()
             self.results_stack.setCurrentWidget(self.gallery)
@@ -606,6 +613,21 @@ class NamesPane(QWidget):
         if not index.isValid():
             return ""
         return str(index.data(ListEntryModel.PayloadRole) or "").strip()
+
+    def focus_person(self, name: str) -> None:
+        """Select a saved identity by name after the People list has loaded."""
+        target = str(name or "").strip()
+        if not target:
+            return
+        if self.names_model.row_for_payload(target) < 0:
+            self.refresh_names(preserve_name=target)
+            return
+        self._select_name(target)
+
+    def _request_manage_selected_person(self) -> None:
+        name = self._current_name() or self._selected_name
+        if name:
+            self.manage_person_requested.emit(name)
 
     def eventFilter(self, watched, event):  # type: ignore[override]
         if watched is self.names_list.viewport():
@@ -863,6 +885,7 @@ class NamesPane(QWidget):
 
     def _on_name_selected(self) -> None:
         name = self._current_name()
+        self.manage_person_button.setEnabled(bool(name))
         if not name or name == self._selected_name and self._photos_thread is not None:
             return
         self._selected_name = name
@@ -1353,7 +1376,7 @@ class NamesPane(QWidget):
         active_name = self._current_name() or self._selected_name
         busy = self._mutation_job is not None
         editable = selected_count > 0 and not busy and not self._read_only_mode
-        return [
+        actions = [
             (
                 "Rename Selected…",
                 "Move only the active name's face labels in the selected photos to a different saved name.",
@@ -1367,6 +1390,13 @@ class NamesPane(QWidget):
                 editable and bool(active_name),
             ),
         ]
+        export = getattr(self, "write_face_names_requested", None)
+        if callable(export):
+            actions.append((
+                "Write names to photos…", "Preview the JPEG and XMP destinations for selected photos.",
+                lambda: export(self._selected_image_paths()), editable,
+            ))
+        return actions
 
     def _rename_selected_images(self) -> None:
         paths = self._selected_image_paths()

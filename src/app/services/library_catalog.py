@@ -14,7 +14,8 @@ from uuid import uuid4
 
 from PIL import ExifTags, Image
 
-from app.path_scope import roots_scope_sql
+from app.path_scope import folder_scope_sql, normalized_path_is_within_scope, roots_scope_sql
+from app.services.discovery import photo_root_is_available
 from app.services.source_admission import SourceAdmissionPolicy
 from infra.cancel import Cancelled, raise_if_cancelled
 from infra.logging_config import get_logger
@@ -188,6 +189,8 @@ class CatalogQuery:
     order: str = "captured_desc"
     offset: int = 0
     limit: int = 240
+    # Runtime guard for saved queries. The saved scope is serialized separately.
+    available_scope_paths: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -705,6 +708,92 @@ class LibraryCatalogService:
             paths.append((path, stat))
         paths.sort(key=lambda item: self.canonical_path(item[0]))
         known = self._asset_fingerprints_for_root(root.root_id)
+        return self._index_paths(
+            root, paths, known, filtered=filtered, force=force,
+            progress_callback=progress_callback, cancel_check=cancel_check,
+            on_committed_batch=on_committed_batch, reconcile_folder=root.path,
+        )
+
+    def index_discovered_folder(
+        self, folder: str, records: Iterable[tuple[str, int, int]], *, complete: bool,
+        paused: tuple[str, ...] = (), force: bool = False, progress_callback=None,
+        cancel_check=None, on_committed_batch=None,
+    ) -> dict[str, int]:
+        """Update a selected subtree from a discovery snapshot in the catalog worker.
+
+        Retain existing asset ownership across overlapping registrations. Only a
+        complete snapshot may reconcile missing rows within the selected subtree.
+        """
+        folder = self.canonical_path(folder)
+        paused = tuple(self.canonical_path(path) for path in paused)
+        raise_if_cancelled(cancel_check)
+        roots = self.list_roots()
+        covering = [root for root in roots if normalized_path_is_within_scope(folder, root.path)]
+        owner = max(covering, key=lambda item: len(item.path)) if covering else None
+        if not Path(folder).is_dir():
+            raise FileNotFoundError(f"Photo folder is unavailable: {folder}")
+        if owner is None:
+            owner = self.register_root(folder)
+            roots.append(owner)
+        if not owner.enabled:
+            return {**self._empty_scan_stats(), "disabled": 1}
+        children = sorted(
+            (root for root in roots if root != owner and normalized_path_is_within_scope(root.path, folder)),
+            key=lambda item: -len(item.path),
+        )
+        enabled_ids = {root.root_id for root in roots if root.enabled}
+        where, params = folder_scope_sql("image_path", folder)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT image_path, root_id, mtime_ns, file_size, metadata_mtime_ns, metadata_size "
+                f"FROM catalog_assets WHERE {where}", params,
+            ).fetchall()
+        owners = {row["image_path"]: row["root_id"] for row in rows}
+
+        def is_indexable(path, root_id):
+            return root_id in enabled_ids and not any(
+                normalized_path_is_within_scope(path, blocked) for blocked in paused
+            )
+
+        known = {
+            row["image_path"]: tuple(int(row[field]) for field in ("mtime_ns", "file_size", "metadata_mtime_ns", "metadata_size"))
+            for row in rows if is_indexable(row["image_path"], row["root_id"])
+        }
+        paths = []
+        for image_path, _mtime, _size in records:
+            raise_if_cancelled(cancel_check)
+            path = self.canonical_path(image_path)
+            if not normalized_path_is_within_scope(path, folder):
+                continue
+            if path not in owners:
+                registered = next((root for root in children if normalized_path_is_within_scope(path, root.path)), owner)
+                owners[path] = registered.root_id
+            if not is_indexable(path, owners[path]):
+                continue
+            try:
+                paths.append((Path(path), Path(path).stat()))
+            except OSError:
+                complete = False
+        return self._index_paths(
+            owner, paths, known, owners=owners, complete=complete, force=force,
+            record_full_scan=owner.path == folder, progress_callback=progress_callback,
+            cancel_check=cancel_check, on_committed_batch=on_committed_batch, reconcile_folder=folder,
+        )
+
+    def remove_folder_index(self, folder: str) -> None:
+        """Remove indexed assets and their search rows under a canonical folder."""
+        where, params = folder_scope_sql("image_path", self.canonical_path(folder))
+        with self._connect() as connection:
+            paths = [row[0] for row in connection.execute(f"SELECT image_path FROM catalog_assets WHERE {where}", params)]
+        self._delete_assets(paths)
+
+    def _index_paths(
+        self, root, paths, known, *, filtered=0, owners=None, complete=True,
+        record_full_scan=True, force=False, progress_callback=None, cancel_check=None,
+        on_committed_batch=None, reconcile_folder: str | None = None,
+    ) -> dict[str, int]:
+        """Read changed metadata and commit assets with their search rows in batches."""
+        owners = owners or {}
         current_paths: set[str] = set()
         updated = 0
         unchanged = 0
@@ -755,7 +844,7 @@ class LibraryCatalogService:
                 continue
             asset = self._read_asset(
                 canonical,
-                root.root_id,
+                owners.get(canonical, root.root_id),
                 stat,
                 metadata_mtime_ns=metadata_mtime_ns,
                 metadata_size=metadata_size,
@@ -775,16 +864,21 @@ class LibraryCatalogService:
             if progress_callback and (index == total or index % 24 == 0):
                 progress_callback(int(index * 100 / max(1, total)), f"Cataloging {index}/{total} photos in {root.display_name}")
         _flush_pending()
-        stale = sorted(set(known) - current_paths)
+        raise_if_cancelled(cancel_check)
+        if reconcile_folder is not None and not photo_root_is_available(reconcile_folder):
+            raise FileNotFoundError(f"Photo folder is unavailable: {reconcile_folder}")
+        stale = sorted(set(known) - current_paths) if complete else []
         if stale:
             self._delete_assets(stale)
             _notify_committed(removed=len(stale))
-        with self._connect() as connection:
-            connection.execute(
-                "UPDATE library_roots SET last_scan_at=?, last_error='' WHERE root_id=?",
-                (self._now(), root.root_id),
-            )
+        if complete and record_full_scan:
+            with self._connect() as connection:
+                connection.execute(
+                    "UPDATE library_roots SET last_scan_at=?, last_error='' WHERE root_id=?",
+                    (self._now(), root.root_id),
+                )
         return {
+            "complete": complete,
             "discovered": total,
             "filtered": filtered,
             "updated": updated,
@@ -837,6 +931,51 @@ class LibraryCatalogService:
         items = tuple(self._asset_from_row(row) for row in rows)
         next_offset = offset + len(items) if offset + len(items) < total else None
         return CatalogPage(items=items, total_count=total, next_offset=next_offset)
+
+    def count_assets(self, query: CatalogQuery) -> int:
+        """Count indexed photos matching a scope without loading asset records."""
+        where, args = self._asset_where(query)
+        with self._connect() as connection:
+            return int(connection.execute(
+                f"SELECT COUNT(*) FROM catalog_assets asset "
+                f"JOIN library_roots root ON asset.root_id=root.root_id WHERE {where}", args,
+            ).fetchone()[0])
+
+    def refresh_indexed_metadata(self, paths: Iterable[str], *, progress_callback=None, cancel_check=None) -> int:
+        """Refresh changed metadata on existing enabled assets, keeping their owners."""
+        paths = tuple(dict.fromkeys(self.canonical_path(path) for path in paths))
+        updated = 0
+        for start in range(0, len(paths), CATALOG_WRITE_BATCH_SIZE):
+            raise_if_cancelled(cancel_check)
+            batch = paths[start:start + CATALOG_WRITE_BATCH_SIZE]
+            placeholders = ",".join("?" for _ in batch)
+            with self._connect() as connection:
+                rows = connection.execute(
+                    f"SELECT asset.image_path, asset.root_id FROM catalog_assets asset "
+                    f"JOIN library_roots root ON asset.root_id=root.root_id "
+                    f"WHERE root.enabled=1 AND asset.image_path IN ({placeholders})", batch,
+                ).fetchall()
+            refreshed = []
+            for row in rows:
+                raise_if_cancelled(cancel_check)
+                path = Path(row["image_path"])
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                metadata_mtime_ns, metadata_size = self._metadata_sidecar_fingerprint(path)
+                asset = self._read_asset(
+                    str(path), row["root_id"], stat,
+                    metadata_mtime_ns=metadata_mtime_ns, metadata_size=metadata_size,
+                )
+                refreshed.append((asset, int(stat.st_mtime_ns)))
+            raise_if_cancelled(cancel_check)
+            self._upsert_assets(refreshed)
+            updated += len(refreshed)
+            if progress_callback:
+                processed = start + len(batch)
+                progress_callback(processed * 100 // len(paths), f"Checked {processed:,} of {len(paths):,} changed photos")
+        return updated
 
     def query_timeline(
         self,
@@ -1034,28 +1173,34 @@ class LibraryCatalogService:
             row = connection.execute("SELECT * FROM cluster_contexts WHERE cache_key=?", (str(cache_key),)).fetchone()
         return self._context_from_row(row) if row is not None else None
 
-    def search_cluster_contexts(self, text: str, *, limit: int = 80) -> ClusterContextPage:
+    def search_cluster_contexts(
+        self, text: str, *, limit: int = 80, scope_paths: tuple[str, ...] | None = None,
+    ) -> ClusterContextPage:
         query = " ".join(str(text or "").split())
         if not query:
             return ClusterContextPage()
+        scope_sql, scope_args = roots_scope_sql("context.representative_path", scope_paths) if scope_paths is not None else ("1=1", [])
         with self._connect() as connection:
             if self._fts_available:
                 try:
                     rows = connection.execute(
-                        """
+                        f"""
                         SELECT context.* FROM cluster_context_fts fts
                         JOIN cluster_contexts context ON context.context_id=fts.context_id
-                        WHERE cluster_context_fts MATCH ? ORDER BY bm25(cluster_context_fts), context.updated_at DESC LIMIT ?
+                        WHERE cluster_context_fts MATCH ? AND {scope_sql}
+                        ORDER BY bm25(cluster_context_fts), context.updated_at DESC LIMIT ?
                         """,
-                        (self._fts_query(query), max(1, min(500, int(limit)))),
+                        (self._fts_query(query), *scope_args, max(1, min(500, int(limit)))),
                     ).fetchall()
                 except sqlite3.OperationalError:
                     rows = []
             else:
                 pattern = f"%{query}%"
                 rows = connection.execute(
-                    "SELECT * FROM cluster_contexts WHERE title LIKE ? OR description LIKE ? OR keywords_json LIKE ? ORDER BY updated_at DESC LIMIT ?",
-                    (pattern, pattern, pattern, max(1, min(500, int(limit)))),
+                    f"SELECT context.* FROM cluster_contexts context "
+                    f"WHERE (title LIKE ? OR description LIKE ? OR keywords_json LIKE ?) AND {scope_sql} "
+                    f"ORDER BY updated_at DESC LIMIT ?",
+                    (pattern, pattern, pattern, *scope_args, max(1, min(500, int(limit)))),
                 ).fetchall()
         items = tuple(self._context_from_row(row) for row in rows)
         return ClusterContextPage(items=items, total_count=len(items))
@@ -1263,10 +1408,11 @@ class LibraryCatalogService:
             placeholders = ",".join("?" for _ in query.root_ids)
             clauses.append(f"asset.root_id IN ({placeholders})")
             args.extend(str(value) for value in query.root_ids)
-        if query.scope_paths is not None:
-            scope_clause, scope_args = roots_scope_sql("asset.image_path", query.scope_paths)
-            clauses.append(scope_clause)
-            args.extend(scope_args)
+        for paths in (query.scope_paths, query.available_scope_paths):
+            if paths is not None:
+                scope_clause, scope_args = roots_scope_sql("asset.image_path", paths)
+                clauses.append(scope_clause)
+                args.extend(scope_args)
         if query.folder:
             folder = self.canonical_path(query.folder).rstrip("/\\")
             clauses.append("(asset.parent_path=? OR asset.parent_path LIKE ?)")

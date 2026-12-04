@@ -1,5 +1,9 @@
 # Benchmarks
 
+## 2026-12-02 Small machine Library capacity check
+
+The generated browse and index replay used the production Qt application, 10,000 deterministic 1×1 PNGs, and an isolated settings profile and Data Home. The Linux x86-64 cgroup enforced a two-core quota, 1.5 GiB RAM and zero swap. Two runs discovered all 10,000 paths in 0.88–0.89 s, completed metadata indexing in 3.24–3.35 s from discovery start, and paged through the last 500-photo page. The cgroup reported about 181 MiB peak in both runs. The report also retains the process RSS high-water reading, which uses a different accounting boundary. This fixture exercises path and catalogue scale. It does not measure representative image decoding or model inference. See [the replay command](BUILD.md#small-machine-linux-x86-64).
+
 ## 2026-09-26 durable-operation fault inventory (UX-17, partial)
 
 `scripts/verify_durable_fault_matrix.py` validated the machine-readable

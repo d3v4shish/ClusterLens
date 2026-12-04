@@ -219,6 +219,9 @@ class JobsDialog(QDialog):
         self.cancel_selected_btn.setAccessibleName("Cancel selected job")
         self.cancel_selected_btn.clicked.connect(self._cancel_selected)
         close_row.addWidget(self.cancel_selected_btn)
+        self.job_action_button = QPushButton(self)
+        self.job_action_button.clicked.connect(self._run_selected_action)
+        close_row.addWidget(self.job_action_button)
         close_row.addStretch(1)
         close_btn = QPushButton("Close")
         close_btn.setAccessibleName("Close Jobs history")
@@ -382,6 +385,16 @@ class JobsDialog(QDialog):
     def _update_cancel_state(self) -> None:
         job = self._selected_job()
         self.cancel_selected_btn.setEnabled(bool(job is not None and job.cancellable))
+        action = job.action_label if job and job.finished_at_s is not None and job.action_fn else ""
+        self.job_action_button.setText(action)
+        self.job_action_button.setVisible(bool(action))
+
+    def _run_selected_action(self) -> None:
+        job = self._selected_job()
+        if job and job.finished_at_s is not None and job.action_fn:
+            callback = job.action_fn
+            self.accept()
+            callback()
 
     def _cancel_selected(self) -> None:
         job = self._selected_job()

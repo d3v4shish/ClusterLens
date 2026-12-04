@@ -1,5 +1,116 @@
 # Current implementation plan
 
+## First grouping run
+
+- [x] Show the exact grouping target and recheck only the submitted files. Offer to continue with the remaining photos when files disappear.
+- [x] Size Basic groups after decoding, preserve manual settings in Advanced, and leave weak matches ungrouped.
+- [x] Keep pending selections through model setup, and show stages, cancellation and result counts in Organize and Jobs.
+
+Verification covered 99 focused tests, including a missing selected file, model recovery with the same selection, a small run with a decode failure, and matching counts in Organize and Jobs. The offscreen replay passed at 1280×720 and 1920×1080 with 100% and 200% text. Group quality with real model weights remains unverified.
+
+## Compact Organize toolbar
+
+- [x] Keep folder navigation, view controls, grouping, progress, and results in one responsive toolbar. Show secondary photo actions only for a selection.
+- [x] Group one folder or all available selected folders with the current Advanced settings. Preserve explicit tag-filtered runs and stop if a captured folder disappears.
+
+The offscreen desktop replay passed at 1280×720 and 1920×1080 with 100% and 200% text. Regression coverage includes scoped discovery, changed algorithms and recursion, a deleted target folder, saved tag filters, and keyboard navigation. The wider run passed 149 tests and reported two Library failures involving index pausing and the Ctrl+F destination. Real-model clustering was outside this verification.
+
+## Library search and Timeline
+
+- [x] Move smart albums into Saved searches and preserve stored filters and folder scope. Verify save, update, and current-folder intersection.
+- [x] Show index coverage and offer recovery and filter clearing from Search.
+- [x] Group Timeline parsing under Date rules and refresh edited photos after a metadata save.
+
+Verification covered 82 focused tests, including saved-scope intersection, Search recovery actions, and a capture-time save through the Inspector that moves one photo in Timeline. The offscreen desktop replay passed at 1280×720 and 1920×1080 with 100% and 200% text.
+
+## Photo folders
+
+- [x] Stage additions, removals, and replacements in Manage folders after the first folder. Keep the existing scope until Apply and show per-folder discovery and index progress.
+- [x] Detect missing folders while the app is open, clear stale results, stop affected jobs, and rediscover returned folders while preserving saved data.
+
+Verification covered 79 focused tests, including a folder that disappeared, returned at the same path, and was then removed while another folder stayed available. It also covered a disconnect immediately before stale-index reconciliation. The offscreen desktop replay passed at 1280×720 and 1920×1080 with 100% and 200% text. Physical mount and unmount behavior remains unverified.
+
+## Custom resource budgets
+
+- [x] Save Custom RAM, CPU, job, and disk budgets in Performance settings. Verify worker delivery, scheduling, and preserved cached checkpoints.
+- [x] Report the active preset and separate Linux hard ceiling. Validate the optional launcher scope and Settings behavior.
+- [ ] Qualify a real 10,000-photo run that reaches a managed budget and resumes after it is raised.
+
+## Small machine
+
+- [x] Expose the CPU-only profile in Settings and through the source launcher. Verify fixed resource settings and model selection.
+- [x] Bound thumbnail memory, page library results, and persist completed inference work for reuse.
+- [ ] Qualify the full real-model app workflow on Linux x86-64 using 10,000 photos, two cores, a 1.5 GiB cgroup, and swap disabled. Record memory, pause and restart correctness, and the photo outcomes.
+
+The production Library replay passed twice under the requested cgroup constraints with 10,000 generated photos. Real-model capacity and restart behavior across the full 10,000-photo workload remain unverified. See the [workflow review](docs/workflow-review.md) and [qualification prerequisites](BUILD.md).
+
+## Four-workspace simplification
+
+- [x] Library offers Add folder, shared scoped search, partial-index feedback and one save-as-album action.
+- [x] People has three primary views. Review groups saved unnamed faces across selected folders and supports deselecting mismatches, individual faces, skip and undo.
+- [x] Organize shows grouping targets and result counts, offers group actions, and puts model options and resource confirmation in the grouping workflow.
+- [x] Tools distinguishes selected and bulk duplicate previews, protects keepers, and shows the destination of batch and Inspector edits.
+- [x] Workspace status shows model acquisition progress. Legacy routes, keyboard navigation and large-text layouts are covered by the desktop replay.
+
+The offscreen replay in `scripts/verify_ui_redesign.py` passed at 1280×720 and 1920×1080 with 100% and 200% text. It used generated photos and a disposable SQLite face library to verify local naming and Undo. Focused regressions exercised mismatch selection, single-face fallback, multi-folder scope, keeper protection, saving typed album criteria, and the one-time CPU decision. The final focused runs passed 178 tests and 38 subtests with the existing job coordinator and offline model fixtures. Guided Undo restored the original group after advancing and preserved the preceding undo batch when a later save skipped all selected faces.
+
+## 2026-12-02 People header density
+
+- [x] Share rows across People navigation, active scan controls, and the results filter. Verify named keyboard routes, scan cancellation, and the panel toggle on populated Detect results.
+
+The focused UI and support suites passed 200 tests. The offscreen shell matrix passed at 1280×720 and 1920×1080 with 100% and 200% text. A populated replay of Detect faces at the same sizes and text scales used 12 generated photos and simulated scan progress. It checked the results filter and collapsed and reopened the task panel. At 1920×1080 with 100% text, the matched scan layout moved the results tabs 103 pixels up.
+
+## 2026-12-02 SCRFD face-region geometry
+
+- [x] Decode box and landmark offsets for both SCRFD export formats. Refresh stale scan records in approved folders and preserve saved review decisions. Cover both offset formats, repeat scans, and reviewed rows.
+
+105 focused face and People tests passed. The updated desktop session refreshed 480 photos with CUDA for both detection and embedding. An offscreen viewer check rendered the corrected regions at fit and zoom for the reported photo. Its largest region went from 96% to about 1% of the image.
+
+## 2026-12-02 People workflow and library reconnect
+
+- [x] Add folder-specific scan consent and pause state. Verify initial approval, model readiness, zero-face completion, stop and continue, and scans restricted to approved folders on refresh.
+- [x] Save face-region names in the local library. Verify rename and unlabel persistence, undo, XMP import precedence, and explicit metadata export.
+- [x] Preview and reconnect saved face libraries using matching face models and remapped photo folders. Verify reusable, changed, and missing originals, target conflicts, cancellation, metadata integrity, and recoverable replacement.
+
+The focused regressions passed 154 tests. The People-related desktop smoke replay passed 171 tests and 11 subtests after an initial Qt teardown abort. The offscreen shell matrix passed at 1280×720 and 1920×1080 with 100% and 200% text. The NVMe archive replay used a disposable destination and preserved 6,214 named face regions across 17 people. It found 11,307 reusable scan records and 35 changed photos. The matching SCRFD and ArcFace model bundles were readable. Scan lifecycle checks used simulated inference.
+
+## 2026-12-02 Organize layout and thumbnail rows
+
+- [x] Put Basic and Advanced beside the Organize tabs. Keep grouping actions in a responsive toolbar with a short status that survives thumbnail loading.
+- [x] Restore photo row heights when headers move and clip tile painting to each cell. Cover bulk and individual toggles, same-row-count replacement, resize, thumbnail size, and asynchronous reflow in the sectioned gallery tests.
+
+The sectioned gallery, UX acceptance, and production support suites passed all 136 tests. The offscreen shell matrix and the grouped-photo replay passed at 1280×720 and 1920×1080 with 100% and 200% text. The replay used 28 generated photos and exercised keyboard mode switching, collapse and expand, grouping, success, no groups, and missing-model feedback. The shared Jobs header can still clip its active-job text and buttons at 1280×720 with 200% text.
+
+## Desktop workflow completion
+
+- [x] Opening, folders, Jobs, and Recovery. The first folder opens in Library. Saved missing sources can be located from the scope bar. Jobs offers actions on current discovery and duplicate results. Recent recoverable operations appear in Tools even with an empty scope.
+- [x] Library, timeline, search, albums, duplicates, and batch tools. Distinct index and empty states, selection counts, duplicate scan evidence, and keeper explanations guide review and existing previews.
+- [x] Organize, models, tags, and descriptions. The group action shows photo count. Model setup resumes the captured grouping request if its inputs still match. Preflight reports RAM and cache-disk headroom. Group actions include tags and manual descriptions.
+- [x] People and photo viewer. Detect can resume after setup for the same active scope. The shared viewer retains the source workspace and explains where edits are saved.
+- [x] Integration. The shell owner reviewed shared app edits and ran combined regressions, rendered navigation, and real offline model exercises.
+
+Parallel execution uses three Luna workers for independent components while Sol owns the shell and integration. Workers patch only their assigned regions of shared files. Local verification uses bounded thread counts and a separate settings and Data Home directory for each process. The existing coordinator remains responsible for application runtime concurrency.
+
+The integrated run passed 445 tests and 54 subtests across production support, desktop smoke, UX acceptance, folder indexing, startup readiness, sectioned gallery, settings, and the work coordinator. A final focused run passed 17 workflow cases including cached model data coverage in duplicate scan results. Run from the checkout with `QT_QPA_PLATFORM=offscreen .venv/bin/python -B -m pytest -q tests/test_production_support.py tests/test_ui_ux_acceptance.py tests/test_ui_smoke.py tests/test_folder_index.py tests/test_startup_readiness.py tests/test_sectioned_gallery.py tests/test_settings_registry.py tests/test_work_coordinator.py` and an isolated XDG profile.
+
+The offscreen `scripts/verify_ui_redesign.py` matrix passed at 1280×720 with 100% and 200% text. Separate desktop replays used four generated photos and an empty temporary Data Home. **Use existing SigLIP** imported the verified NVMe snapshot offline and resumed the original request into two groups on CPU and on the RTX 4090. Both replays waited for application shutdown. The capacity prompt remains a headroom check with no reliable peak RAM or VRAM estimate.
+
+## 2026-12-01 Workflow readiness feedback
+
+- [x] Show local runtime and model blockers in Organize and People, with Settings and retry actions. Verify missing, checking, failed, and ready states plus workspace switching.
+- [x] Distinguish zero groups, zero duplicate candidates, and incomplete index work from success that produced results. Verify outlier-only clustering and empty duplicate and burst results without changing source photos.
+
+Verification from the checkout with an isolated XDG profile: `QT_QPA_PLATFORM=offscreen .venv/bin/python -B -m pytest -q tests/test_startup_readiness.py tests/test_production_support.py tests/test_ui_ux_acceptance.py tests/test_folder_index.py` passed 118 tests and 38 subtests. An offscreen 1280×720 launch with two generated photos and an empty model cache showed the missing SigLIP and FaceNet notices in their workspaces. Real model provisioning and inference were outside these checks.
+
+## 2026-12-01 Workspace workflow redesign
+
+- [x] Copy the NVMe revision and local Roots and CUDA fixes into the Workspace checkout. Verify the project-local CPU and GPU launchers.
+- [x] Connect Apply to progressive browsing and local metadata indexing. Verify overlapping folders, incomplete scans, pause, retry, cancellation, and read-only profile restoration.
+- [x] Update Library navigation, Organize selection, People tasks, duplicate review, and recovery links. Verify saved state and keyboard access.
+- [x] Verify the Data Home backup, switch the desktop shortcut, and open the Workspace app with the prior profile. The live Pictures scan indexed 480 photos.
+
+Build and launch checks passed. The full suite exercised the 40 process-kill recovery cases. Focused reruns passed after fixture and implementation fixes, including loopback and single-instance checks on the host. Native display and keyboard checks passed at 1280×720 and 1080×1600 with 100% text. The NVMe baseline and Workspace build both have clipping in the 720×1280, 200% stress check. Torch CUDA, ONNX Runtime CUDA, and cuML HDBSCAN passed on the RTX 4090. The final settings, folder-index, and asynchronous-close checks passed.
+
 ## 2026-09-25 complete UI/UX, concurrency and stability remediation plan
 
 Target: **ClusterLens**, branch **main**. This is the authoritative implementation and remaining-work plan for the September 25 audit and the earlier performance/stability requests. Checked work requires the evidence recorded below; unchecked work is not a release claim. Preserve the existing implementation and user changes; root-only pre-promotion work remains in a separate, unmerged local backup branch.

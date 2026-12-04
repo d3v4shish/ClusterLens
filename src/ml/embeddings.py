@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import inspect
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -22,7 +23,12 @@ from app.services.onnx_models import OnnxModelService
 from infra.cancel import raise_if_cancelled
 from infra.cache import CacheService
 from infra.logging_config import get_logger
-from infra.performance import PerformanceProfile, select_performance_profile
+from infra.performance import (
+    PerformanceProfile,
+    SMALL_MACHINE_MAX_DECODE_PIXELS,
+    select_performance_profile,
+    small_machine_memory_pressure,
+)
 from infra.runtime import ExecutionPolicy, RuntimeCapabilityService
 from infra.settings import configure_model_cache_environment, get_settings
 
@@ -45,6 +51,10 @@ except Exception:
             pass
 
 LOGGER = get_logger(__name__)
+
+
+class ImageDecodeLimitError(ValueError):
+    """Raised before decoding a source image above the Small Machine pixel cap."""
 
 
 @contextmanager
@@ -120,14 +130,24 @@ class ModelManager:
         self.allow_model_downloads = bool(allow_model_downloads)
         self.load_text_tokenizer = bool(load_text_tokenizer)
         self.model_asset_service = ModelAssetService()
-        self.onnx_service = OnnxModelService(execution_policy=self.execution_policy, runtime_service=self.runtime_service)
-        self._models: dict[tuple[str, bool], ModelBundle] = {}
+        self.onnx_service = OnnxModelService(
+            execution_policy=self.execution_policy,
+            runtime_service=self.runtime_service,
+            performance_profile=self.performance_profile,
+        )
+        self._models: dict[tuple[str, bool, str], ModelBundle] = {}
 
-    def get_bundle(self, model_name: str, use_onnx: bool | None = None) -> ModelBundle:
+    def get_bundle(
+        self,
+        model_name: str,
+        use_onnx: bool | None = None,
+        performance_profile: PerformanceProfile | None = None,
+    ) -> ModelBundle:
         use_onnx = self.use_onnx if use_onnx is None else use_onnx
-        cache_key = (model_name, bool(use_onnx))
+        profile = performance_profile or self.performance_profile
+        cache_key = (model_name, bool(use_onnx), profile.name)
         if cache_key not in self._models:
-            self._models[cache_key] = self._load_bundle(model_name, bool(use_onnx))
+            self._models[cache_key] = self._load_bundle(model_name, bool(use_onnx), profile)
         return self._models[cache_key]
 
     def static_signature(self, model_name: str, use_onnx: bool | None = None) -> str | None:
@@ -157,7 +177,12 @@ class ModelManager:
         revision = self.model_asset_service.local_cache_revision(base_model_name)
         return f"{base_signature}:asset={revision or 'unresolved'}"
 
-    def _load_bundle(self, model_name: str, use_onnx: bool) -> ModelBundle:
+    def _load_bundle(
+        self,
+        model_name: str,
+        use_onnx: bool,
+        performance_profile: PerformanceProfile | None = None,
+    ) -> ModelBundle:
         base_model_name = "convnext" if model_name == "phash_embedding" else model_name
         attempt_onnx = self._should_attempt_onnx(use_onnx)
         if use_onnx and not attempt_onnx:
@@ -177,6 +202,7 @@ class ModelManager:
                 base_model_name,
                 asset_bundle.model_path,
                 self.execution_policy.onnx_provider,
+                performance_profile=performance_profile,
             )
             if onnx_session is not None:
                 input_size = asset_bundle.input_size
@@ -406,7 +432,13 @@ class ModelManager:
         model = model.eval()
         onnx_session = None
         if attempt_onnx and family == "torchvision":
-            onnx_session = self.onnx_service.session_for(base_model_name, model, input_size, self.execution_policy.onnx_provider)
+            onnx_session = self.onnx_service.session_for(
+                base_model_name,
+                model,
+                input_size,
+                self.execution_policy.onnx_provider,
+                performance_profile=performance_profile,
+            )
         if onnx_session is None:
             model = model.to(self.device).eval()
             device_label = str(self.device)
@@ -431,9 +463,13 @@ class ModelManager:
             and self.execution_policy.onnx_provider != "CUDAExecutionProvider"
         )
 
-    def suggested_batch_size(self, model_name: str) -> int:
+    def suggested_batch_size(
+        self,
+        model_name: str,
+        performance_profile: PerformanceProfile | None = None,
+    ) -> int:
         if self.device.type != "cuda":
-            return self._cpu_batch_size(model_name)
+            return self._cpu_batch_size(model_name, performance_profile)
         try:
             free_bytes, _ = torch.cuda.mem_get_info()
         except Exception:
@@ -449,16 +485,16 @@ class ModelManager:
         }.get(model_name, 24 * 1024 * 1024)
         headroom_bytes = max(0, int(self.performance_profile.vram_headroom_mb)) * 1024 * 1024
         usable_bytes = max(per_image_bytes, int(free_bytes) - headroom_bytes)
-        return max(1, min(self._gpu_batch_size(model_name), int(usable_bytes // per_image_bytes)))
+        return max(1, min(self._gpu_batch_size(model_name, performance_profile), int(usable_bytes // per_image_bytes)))
 
-    def _cpu_batch_size(self, model_name: str) -> int:
-        base = self.performance_profile.cpu_batch_size
+    def _cpu_batch_size(self, model_name: str, performance_profile: PerformanceProfile | None = None) -> int:
+        base = (performance_profile or self.performance_profile).cpu_batch_size
         if model_name in {"dino_large", "dinov2_base", "vit", "clip", "openclip", "siglip"}:
             return max(1, base // 2)
         return base
 
-    def _gpu_batch_size(self, model_name: str) -> int:
-        base = self.performance_profile.gpu_batch_size
+    def _gpu_batch_size(self, model_name: str, performance_profile: PerformanceProfile | None = None) -> int:
+        base = (performance_profile or self.performance_profile).gpu_batch_size
         if model_name in {"dino_large", "dinov2_base"}:
             return max(1, base // 2)
         return base
@@ -528,9 +564,15 @@ class EmbeddingService:
         use_cache_lookup: bool = True,
         path_fingerprints: dict[str, tuple[int, int]] | None = None,
         cancel_check=None,
+        performance_profile: str | None = None,
     ) -> tuple[list[tuple[str, np.ndarray]], dict]:
         image_paths = list(image_paths)
         raise_if_cancelled(cancel_check)
+        active_profile = (
+            select_performance_profile(performance_profile)
+            if performance_profile
+            else self.performance_profile
+        )
         static_signature_fn = getattr(self.model_manager, "static_signature", None)
         static_signature = static_signature_fn(model_name, use_onnx) if callable(static_signature_fn) else None
         if use_cache_lookup and static_signature:
@@ -569,10 +611,28 @@ class EmbeddingService:
 
         model_load_start = time.perf_counter()
         raise_if_cancelled(cancel_check)
-        bundle = self.model_manager.get_bundle(model_name, use_onnx=use_onnx)
+        if active_profile.name == "small_machine" and small_machine_memory_pressure():
+            raise ValueError("Grouping paused to free memory. Run Group photos again to resume from saved embeddings.")
+        get_bundle = self.model_manager.get_bundle
+        try:
+            bundle_parameters = inspect.signature(get_bundle).parameters
+        except (TypeError, ValueError):
+            bundle_parameters = {}
+        bundle_kwargs = {"use_onnx": use_onnx}
+        if "performance_profile" in bundle_parameters:
+            bundle_kwargs["performance_profile"] = active_profile
+        bundle = get_bundle(model_name, **bundle_kwargs)
         raise_if_cancelled(cancel_check)
         model_load_time_s = round(time.perf_counter() - model_load_start, 3)
-        batch_size = max(1, self.model_manager.suggested_batch_size(model_name))
+        suggest_batch_size = self.model_manager.suggested_batch_size
+        try:
+            suggested_parameters = inspect.signature(suggest_batch_size).parameters
+        except (TypeError, ValueError):
+            suggested_parameters = {}
+        if "performance_profile" in suggested_parameters:
+            batch_size = max(1, suggest_batch_size(model_name, performance_profile=active_profile))
+        else:
+            batch_size = max(1, suggest_batch_size(model_name))
         progress = ProgressThrottler(progress_callback, self.settings.progress_emit_interval_s)
 
         cache_keys = self.cache_service.build_embedding_keys(
@@ -608,19 +668,37 @@ class EmbeddingService:
         preprocess_time_s = 0.0
         inference_time_s = 0.0
         oom_backoff = False
-        batches = [uncached[start : start + batch_size] for start in range(0, len(uncached), batch_size)]
-        prefetch_workers = max(1, self.performance_profile.embedding_preprocess_workers)
+        skipped_decode = 0
+        skipped_oversize = 0
+        batch_iter = (
+            uncached[start : start + batch_size]
+            for start in range(0, len(uncached), batch_size)
+        )
+        prefetch_workers = max(1, active_profile.embedding_preprocess_workers)
 
         with ThreadPoolExecutor(max_workers=prefetch_workers) as executor:
             pending: deque[tuple[list[tuple[int, str, str]], Future]] = deque()
-            batch_iter = iter(batches)
 
             def _submit_next() -> None:
                 try:
                     next_batch = next(batch_iter)
                 except StopIteration:
                     return
-                pending.append((next_batch, executor.submit(self._prepare_batch, bundle, next_batch)))
+                max_decode_pixels = (
+                    SMALL_MACHINE_MAX_DECODE_PIXELS
+                    if active_profile.name == "small_machine"
+                    else None
+                )
+                if max_decode_pixels is None:
+                    future = executor.submit(self._prepare_batch, bundle, next_batch)
+                else:
+                    future = executor.submit(
+                        self._prepare_batch,
+                        bundle,
+                        next_batch,
+                        max_decode_pixels=max_decode_pixels,
+                    )
+                pending.append((next_batch, future))
 
             for _ in range(prefetch_workers):
                 _submit_next()
@@ -631,12 +709,36 @@ class EmbeddingService:
                 prepared, kept, prep_elapsed = future.result()
                 raise_if_cancelled(cancel_check)
                 preprocess_time_s += prep_elapsed
-                infer_start = time.perf_counter()
-                embeddings, used_backoff = self._run_model_with_backoff(bundle, prepared)
-                raise_if_cancelled(cancel_check)
-                inference_time_s += time.perf_counter() - infer_start
-                oom_backoff = oom_backoff or used_backoff
-                done = self._store_batch_results(kept, embeddings, model_name, results, pending_writes, done, total, progress)
+                if isinstance(prepared, dict):
+                    skipped_decode += int(prepared.get("_skipped_decode", 0) or 0)
+                    skipped_oversize += int(prepared.get("_skipped_oversize", 0) or 0)
+                if kept:
+                    infer_start = time.perf_counter()
+                    inference_input = (
+                        {key: value for key, value in prepared.items() if not str(key).startswith("_")}
+                        if isinstance(prepared, dict)
+                        else prepared
+                    )
+                    embeddings, used_backoff = self._run_model_with_backoff(bundle, inference_input)
+                    raise_if_cancelled(cancel_check)
+                    inference_time_s += time.perf_counter() - infer_start
+                    oom_backoff = oom_backoff or used_backoff
+                else:
+                    embeddings = []
+                done = self._store_batch_results(
+                    kept, embeddings, model_name, results, pending_writes, done
+                )
+                if active_profile.name == "small_machine":
+                    if pending_writes:
+                        # Commit completed vectors before starting another decode so an
+                        # interrupted run can reuse them after restart.
+                        self.cache_service.put_embeddings_many(pending_writes)
+                        pending_writes.clear()
+                    if small_machine_memory_pressure() and done < total:
+                        raise ValueError(
+                            "Grouping paused to free memory. Run Group photos again to resume from saved embeddings."
+                        )
+                progress.emit(done, total, f"Embedding images ({done}/{total})")
                 _submit_next()
 
         raise_if_cancelled(cancel_check)
@@ -650,6 +752,8 @@ class EmbeddingService:
             "cache_lookup_time_s": cache_lookup_time_s,
             "preprocess_time_s": round(preprocess_time_s, 3),
             "inference_time_s": round(inference_time_s, 3),
+            "skipped_decode": skipped_decode,
+            "skipped_oversize": skipped_oversize,
             "oom_backoff": oom_backoff,
             "model_device": str(self.model_manager.device),
             "amp_enabled": self.model_manager.device.type == "cuda" and bundle.onnx_session is None,
@@ -692,46 +796,79 @@ class EmbeddingService:
         results: list[tuple[str, np.ndarray] | None],
         pending_writes: list[tuple[str, str, str, np.ndarray]],
         done: int,
-        total: int,
-        progress: ProgressThrottler,
     ) -> int:
         for (index, image_path, cache_key), embedding in zip(batch, embeddings):
             results[index] = (image_path, embedding)
             pending_writes.append((cache_key, image_path, model_name, embedding))
             done += 1
-        progress.emit(done, total, f"Embedding images ({done}/{total})")
+        done += max(0, len(batch) - len(embeddings))
         return done
 
-    def _prepare_batch(self, bundle: ModelBundle, batch_items: list[tuple[int, str, str]]):
+    def _prepare_batch(
+        self,
+        bundle: ModelBundle,
+        batch_items: list[tuple[int, str, str]],
+        *,
+        max_decode_pixels: int | None = None,
+    ):
         start = time.perf_counter()
         kept: list[tuple[int, str, str]] = []
+        skipped_decode = 0
+        skipped_oversize = 0
         if bundle.input_mode == "tensor":
             tensors: list[torch.Tensor] = []
             kept_paths: list[str] = []
             for index, path, cache_key in batch_items:
-                tensor = self._load_tensor(path, bundle.preprocess)
+                try:
+                    tensor = self._load_tensor(
+                        path,
+                        bundle.preprocess,
+                        max_decode_pixels=max_decode_pixels,
+                    )
+                except ImageDecodeLimitError:
+                    skipped_oversize += 1
+                    continue
                 if tensor is None:
+                    skipped_decode += 1
                     continue
                 kept.append((index, path, cache_key))
                 kept_paths.append(path)
                 tensors.append(tensor)
             if not tensors:
-                return {"tensor": None, "phash": None}, kept, time.perf_counter() - start
+                return {
+                    "tensor": None,
+                    "phash": None,
+                    "_skipped_decode": skipped_decode,
+                    "_skipped_oversize": skipped_oversize,
+                }, kept, time.perf_counter() - start
             return {
                 "tensor": torch.stack(tensors),
                 "phash": self._phash_features(kept_paths) if bundle.model_name == "phash_embedding" else None,
+                "_skipped_decode": skipped_decode,
+                "_skipped_oversize": skipped_oversize,
             }, kept, time.perf_counter() - start
 
         images = []
         for index, path, cache_key in batch_items:
-            image = self._load_image(path)
+            try:
+                image = self._load_image(path, max_decode_pixels=max_decode_pixels)
+            except ImageDecodeLimitError:
+                skipped_oversize += 1
+                continue
             if image is None:
+                skipped_decode += 1
                 continue
             kept.append((index, path, cache_key))
             images.append(image)
         if not images:
-            return None, kept, time.perf_counter() - start
-        return bundle.preprocess(images=images, return_tensors="pt"), kept, time.perf_counter() - start
+            return {
+                "_skipped_decode": skipped_decode,
+                "_skipped_oversize": skipped_oversize,
+            }, kept, time.perf_counter() - start
+        prepared = bundle.preprocess(images=images, return_tensors="pt")
+        prepared["_skipped_decode"] = skipped_decode
+        prepared["_skipped_oversize"] = skipped_oversize
+        return prepared, kept, time.perf_counter() - start
 
     def _run_model_with_backoff(self, bundle: ModelBundle, prepared_batch) -> tuple[list[np.ndarray], bool]:
         try:
@@ -815,18 +952,40 @@ class EmbeddingService:
         return [embedding.detach().cpu().numpy().astype(np.float32) for embedding in embeddings]
 
     @staticmethod
-    def _load_tensor(image_path: str, preprocess) -> torch.Tensor | None:
+    def _load_tensor(
+        image_path: str,
+        preprocess,
+        *,
+        max_decode_pixels: int | None = None,
+    ) -> torch.Tensor | None:
         try:
             with Image.open(image_path) as image:
+                if max_decode_pixels is not None and int(image.width) * int(image.height) > max_decode_pixels:
+                    raise ImageDecodeLimitError(
+                        f"Small Machine grouping cannot decode images above {max_decode_pixels:,} pixels. "
+                        "Resize or exclude this image, then run Group photos again."
+                    )
                 return preprocess(image.convert("RGB"))
+        except ImageDecodeLimitError:
+            raise
         except Exception:
             return None
 
     @staticmethod
-    def _load_image(image_path: str) -> Image.Image | None:
+    def _load_image(
+        image_path: str,
+        *,
+        max_decode_pixels: int | None = None,
+    ) -> Image.Image | None:
         try:
             with Image.open(image_path) as image:
+                if max_decode_pixels is not None and int(image.width) * int(image.height) > max_decode_pixels:
+                    raise ImageDecodeLimitError(
+                        f"Small Machine grouping cannot decode images above {max_decode_pixels:,} pixels."
+                    )
                 return image.convert("RGB").copy()
+        except ImageDecodeLimitError:
+            raise
         except Exception:
             return None
 

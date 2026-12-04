@@ -145,8 +145,11 @@ class ClusteringService:
         embeddings: list[np.ndarray] | np.ndarray,
         pca_dim: int | None = None,
         similarity_mode: str = "semantic",
+        performance_profile: str | None = None,
     ) -> np.ndarray:
-        prepared, _info = self.prepare_matrix_with_info(embeddings, pca_dim, similarity_mode)
+        prepared, _info = self.prepare_matrix_with_info(
+            embeddings, pca_dim, similarity_mode, performance_profile=performance_profile
+        )
         return prepared
 
     def prepare_matrix_with_info(
@@ -154,11 +157,14 @@ class ClusteringService:
         embeddings: list[np.ndarray] | np.ndarray,
         pca_dim: int | None = None,
         similarity_mode: str = "semantic",
+        performance_profile: str | None = None,
     ) -> tuple[np.ndarray, PreparedMatrixInfo]:
         matrix = np.asarray(embeddings, dtype=np.float32)
         if matrix.shape[0] == 0:
             return matrix, PreparedMatrixInfo.from_matrix(matrix, similarity_mode)
-        return self._prepare_matrix_with_info(matrix, pca_dim, similarity_mode)
+        return self._prepare_matrix_with_info(
+            matrix, pca_dim, similarity_mode, performance_profile=performance_profile
+        )
 
     def cluster_prepared(
         self,
@@ -184,9 +190,14 @@ class ClusteringService:
             backend_options=effective_options,
         )
         clusters = self._clusters_from_labels(metric_matrix, labels, num_clusters, outlier_policy)
-        clusters = self._merge_tiny_clusters(metric_matrix, clusters)
+        if outlier_policy == "basic_similarity":
+            clusters = self._retain_similar_groups(metric_matrix, clusters)
+        else:
+            clusters = self._merge_tiny_clusters(metric_matrix, clusters)
         clusters = self._rerank_cluster_members(metric_matrix, clusters)
-        quality_score, quality_compute_info = self._cluster_quality(metric_matrix, labels)
+        quality_score, quality_compute_info = self._cluster_quality(
+            metric_matrix, labels, performance_profile=performance_profile
+        )
 
         metrics = {
             "backend": used_backend,
@@ -294,6 +305,8 @@ class ClusteringService:
         matrix: np.ndarray,
         pca_dim: int | None,
         similarity_mode: str,
+        *,
+        performance_profile: str | None = None,
     ) -> tuple[np.ndarray, PreparedMatrixInfo]:
         mode = _normalize_similarity_mode(similarity_mode)
         matrix = np.asarray(matrix, dtype=np.float32)
@@ -303,7 +316,8 @@ class ClusteringService:
         normalized = False
         compute_info = VectorComputeInfo("cpu", "numpy-blas-normalize")
 
-        if mode == "semantic":
+        small_machine = str(performance_profile or "").strip().lower() == "small_machine"
+        if mode == "semantic" and not small_machine:
             target_dim = int(pca_dim or DEFAULT_SEMANTIC_PCA_DIM)
             pca_components = _safe_semantic_pca_components(matrix, target_dim)
             if pca_components is not None:
@@ -334,6 +348,8 @@ class ClusteringService:
                 "semantic projection | "
                 f"input {input_dimension} -> PCA {prepared_dimension} | normalized"
             )
+        elif mode == "semantic" and small_machine:
+            space_label = f"semantic full vector | input {input_dimension} -> full {prepared_dimension} | normalized"
         elif mode == "semantic":
             space_label = (
                 "semantic projection fallback | "
@@ -453,6 +469,34 @@ class ClusteringService:
             )
         )
         if backend in {"cosine-kmeans", "sklearn"}:
+            if profile == "small_machine":
+                # Keep one global model while fitting incrementally over bounded
+                # slices. This avoids KMeans' multi-start copies on 2 GB systems.
+                batch_size = min(1024, max(64, num_clusters * 8))
+                batch_size = max(int(num_clusters), batch_size)
+                minibatch = MiniBatchKMeans(
+                    n_clusters=num_clusters,
+                    random_state=int(options["seed"]),
+                    batch_size=batch_size,
+                    n_init=1,
+                    max_iter=int(options["max_iter"]),
+                )
+                start = 0
+                while start < len(matrix):
+                    stop = min(len(matrix), start + batch_size)
+                    if 0 < len(matrix) - stop < num_clusters:
+                        stop = len(matrix)
+                    minibatch.partial_fit(matrix[start:stop])
+                    start = stop
+                labels = np.empty(matrix.shape[0], dtype=np.int32)
+                for start in range(0, len(matrix), batch_size):
+                    stop = min(matrix.shape[0], start + batch_size)
+                    labels[start:stop] = minibatch.predict(matrix[start:stop])
+                return (
+                    labels,
+                    "minibatch-kmeans-small-machine",
+                    VectorComputeInfo("cpu", "sklearn-minibatch-kmeans", ""),
+                )
             labels, compute_info = self.vector_compute.kmeans_labels(
                 matrix,
                 num_clusters,
@@ -633,6 +677,29 @@ class ClusteringService:
                 clusters.setdefault(target, []).append(index)
         return {cluster_id: members for cluster_id, members in clusters.items() if members}
 
+    @staticmethod
+    def _retain_similar_groups(matrix: np.ndarray, clusters: dict[int, list[int]]) -> dict[int, list[int]]:
+        """Keep groups with peer support and leave singletons or weak matches ungrouped."""
+        output: dict[int, list[int]] = {}
+        ungrouped = list(clusters.get(-1, ()))
+        for cluster_id, members in clusters.items():
+            if cluster_id == -1:
+                continue
+            vectors = matrix[members]
+            vectors = vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+            peers = vectors.sum(axis=0) - vectors
+            scores = np.sum(vectors * peers, axis=1) / np.maximum(np.linalg.norm(peers, axis=1), 1e-12)
+            kept = [member for member, score in zip(members, scores) if score >= 0.65]
+            if len(kept) >= 2:
+                output[cluster_id] = kept
+                kept_set = set(kept)
+                ungrouped.extend(member for member in members if member not in kept_set)
+            else:
+                ungrouped.extend(members)
+        if ungrouped:
+            output[-1] = ungrouped
+        return output
+
     def _isolate_outliers(self, matrix: np.ndarray, clusters: dict[int, list[int]]) -> dict[int, list[int]]:
         centroids = self._cluster_centroids(matrix, clusters)
         all_scores: list[float] = []
@@ -701,7 +768,11 @@ class ClusteringService:
         self,
         matrix: np.ndarray,
         labels: np.ndarray,
+        *,
+        performance_profile: str | None = None,
     ) -> tuple[float | None, VectorComputeInfo]:
+        if str(performance_profile or "").strip().lower() == "small_machine":
+            return None, VectorComputeInfo("cpu", "skipped-small-machine")
         unique_labels = {int(label) for label in labels if int(label) != -1}
         if len(unique_labels) < 2 or matrix.shape[0] <= len(unique_labels):
             return None, VectorComputeInfo("cpu", "skipped")

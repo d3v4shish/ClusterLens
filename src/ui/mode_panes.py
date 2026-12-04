@@ -153,7 +153,7 @@ class ActiveRootFileSystemModel(QFileSystemModel):
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole):  # type: ignore[override]
         if role == Qt.ItemDataRole.CheckStateRole and index.isValid() and self.isDir(index):
             path = self.filePath(index)
-            checked = value == Qt.CheckState.Checked or int(value) == int(Qt.CheckState.Checked)
+            checked = value in (Qt.CheckState.Checked, Qt.CheckState.Checked.value)
             self.root_toggle_requested.emit(path, bool(checked))
             return True
         return super().setData(index, value, role)
@@ -523,6 +523,9 @@ class ClusteringOptionsPane(QWidget):
             checkbox.toggled.connect(self.state_changed.emit)
             self.backend_checkboxes[backend] = checkbox
             backend_layout.addWidget(checkbox)
+        backend_controls = list(self.backend_checkboxes.values())
+        for previous, following in zip(backend_controls, backend_controls[1:]):
+            QWidget.setTabOrder(previous, following)
         grouping_layout.addWidget(backend_group)
 
         comparison_group = QGroupBox("Comparison", grouping_page)

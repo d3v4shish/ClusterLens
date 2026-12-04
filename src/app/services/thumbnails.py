@@ -7,6 +7,7 @@ import sqlite3
 import shutil
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
@@ -17,6 +18,7 @@ from PyQt6.QtCore import QRect, QSize, Qt
 from PyQt6.QtGui import QColor, QImage, QImageReader, QPainter, QPen
 
 from infra.settings import get_settings
+from infra.performance import active_resource_budgets
 
 # v3 changes letterbox pixels from opaque white to transparent. The version is
 # part of the cache key, so stale white-backed thumbnails are never reused.
@@ -90,12 +92,17 @@ def _discard_process_disk_index_state(cache_dir: Path) -> None:
         _PROCESS_DISK_INDEX_READY.pop(key, None)
 
 
+_BOUNDED_THUMBNAIL_DECODE = Lock()
+
+
 class ThumbnailService:
     def __init__(self, qimage_cache_size: int | None = None) -> None:
         self.settings = get_settings()
         self.qimage_cache_size = max(32, int(qimage_cache_size or self.settings.thumbnail_cache_size))
         self._qimage_cache: OrderedDict[tuple[str, int], QImage] = OrderedDict()
         self._qimage_cache_lock = Lock()
+        self._cache_byte_limit = None
+        self._source_pixel_limit = None
         self._disk_cache_lock = Lock()
         self._disk_index_initialized = False
         self._last_prune_s = 0.0
@@ -112,6 +119,30 @@ class ThumbnailService:
         with self._qimage_cache_lock:
             while len(self._qimage_cache) > self.qimage_cache_size:
                 self._qimage_cache.popitem(last=False)
+
+    def set_memory_limits(self, *, cache_bytes: int | None, source_pixels: int | None) -> None:
+        """Bound in-memory thumbnails and reject oversized source decodes."""
+        with self._qimage_cache_lock:
+            self._cache_byte_limit = cache_bytes
+            self._source_pixel_limit = source_pixels
+            self._trim_qimage_cache()
+
+    def _trim_qimage_cache(self) -> None:
+        while len(self._qimage_cache) > self.qimage_cache_size:
+            self._qimage_cache.popitem(last=False)
+        if self._cache_byte_limit is not None:
+            size = sum(image.sizeInBytes() for image in self._qimage_cache.values())
+            while size > self._cache_byte_limit:
+                _, image = self._qimage_cache.popitem(last=False)
+                size -= image.sizeInBytes()
+
+    @property
+    def source_pixel_limit(self) -> int | None:
+        return self._source_pixel_limit
+
+    def _check_source_size(self, width: int, height: int) -> None:
+        if self._source_pixel_limit is not None and width * height > self._source_pixel_limit:
+            raise ValueError("Photo exceeds the Small machine decode limit")
 
     def clear_memory_cache(self) -> None:
         with self._qimage_cache_lock:
@@ -170,6 +201,7 @@ class ThumbnailService:
             return thumb_path
         thumb_path.parent.mkdir(parents=True, exist_ok=True)
         with Image.open(image_path) as image:
+            self._check_source_size(*image.size)
             image = ImageOps.exif_transpose(image).convert("RGB")
             image.thumbnail((size, size))
             canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -179,7 +211,10 @@ class ThumbnailService:
             canvas.save(thumb_path, format="WEBP", quality=82, method=4)
         self._record_disk_cache_entry(thumb_path, created=True)
         self._new_since_prune += 1
-        if self._new_since_prune >= self._prune_every_n and (time.time() - self._last_prune_s) >= self._min_prune_interval_s:
+        custom = bool(active_resource_budgets().thumbnail_mib)
+        prune_every = 16 if custom else self._prune_every_n
+        interval = 5.0 if custom else self._min_prune_interval_s
+        if self._new_since_prune >= prune_every and (time.time() - self._last_prune_s) >= interval:
             self.prune_cache()
             self._last_prune_s = time.time()
             self._new_since_prune = 0
@@ -190,6 +225,7 @@ class ThumbnailService:
         reader.setAutoTransform(True)
         source_size = reader.size()
         if source_size.isValid() and source_size.width() > 0 and source_size.height() > 0:
+            self._check_source_size(source_size.width(), source_size.height())
             target_size = source_size.scaled(
                 QSize(size, size),
                 Qt.AspectRatioMode.KeepAspectRatio,
@@ -224,20 +260,23 @@ class ThumbnailService:
                 self._qimage_cache.move_to_end(cache_key)
                 return QImage(cached)
 
-        thumb_path = self.thumbnail_path(image_path, size)
-        image = QImage(str(thumb_path)) if thumb_path.exists() else QImage()
-        if not image.isNull() and thumb_path.exists():
-            self._record_disk_cache_entry(thumb_path)
-        if image.isNull():
-            image = self._load_scaled_source_qimage(image_path, size)
-        if image.isNull():
-            thumb_path = self.ensure_thumbnail(image_path, size)
-            image = QImage(str(thumb_path))
+        # A Small machine window can have work queued by more than one pane.
+        # Serialize their decodes even though each pane owns its worker pool.
+        decode_gate = _BOUNDED_THUMBNAIL_DECODE if self._source_pixel_limit is not None else nullcontext()
+        with decode_gate:
+            thumb_path = self.thumbnail_path(image_path, size)
+            image = QImage(str(thumb_path)) if thumb_path.exists() else QImage()
+            if not image.isNull() and thumb_path.exists():
+                self._record_disk_cache_entry(thumb_path)
+            if image.isNull():
+                image = self._load_scaled_source_qimage(image_path, size)
+            if image.isNull():
+                thumb_path = self.ensure_thumbnail(image_path, size)
+                image = QImage(str(thumb_path))
         with self._qimage_cache_lock:
             self._qimage_cache[cache_key] = QImage(image)
             self._qimage_cache.move_to_end(cache_key)
-            while len(self._qimage_cache) > self.qimage_cache_size:
-                self._qimage_cache.popitem(last=False)
+            self._trim_qimage_cache()
         return image
 
     @staticmethod
@@ -523,7 +562,8 @@ class ThumbnailService:
             _mark_process_disk_index_ready(self.settings.thumbnail_cache_dir)
 
     def prune_cache(self) -> None:
-        max_bytes = int(self.settings.thumbnail_cache_max_bytes)
+        budget_mib = active_resource_budgets().thumbnail_mib
+        max_bytes = budget_mib * 1024**2 if budget_mib else int(self.settings.thumbnail_cache_max_bytes)
         with self._disk_cache_lock:
             try:
                 with closing(self._connect_disk_index()) as connection:

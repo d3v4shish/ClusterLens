@@ -6,10 +6,19 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.path_scope import PathScope
+from app.path_scope import PathScope, normalize_scoped_path
 from app.services.source_admission import SourceAdmissionPolicy
 from infra.cancel import Cancelled
 from infra.settings import get_settings
+
+
+def photo_root_is_available(root: str) -> bool:
+    """Check that a selected directory can be opened without enumerating photos."""
+    try:
+        with os.scandir(root):
+            return True
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -21,6 +30,8 @@ class DiscoveryResult:
     complete: bool = True
     warning_count: int = 0
     filtered_count: int = 0
+    unavailable_roots: tuple[str, ...] = ()
+    incomplete_roots: tuple[str, ...] | None = None
 
 
 class ImageDiscoveryService:
@@ -39,6 +50,7 @@ class ImageDiscoveryService:
         recursive: bool | None = None,
         progress_callback=None,
         cancel_check=None,
+        on_photo_batch=None,
     ) -> DiscoveryResult:
         """Discover a deterministic, de-duplicated union of active roots.
 
@@ -48,7 +60,7 @@ class ImageDiscoveryService:
         protect against symlink aliases across distinct roots.
         """
 
-        scope = PathScope.from_paths(roots)
+        scope = PathScope.from_paths(roots, resolve_symlinks=False)
         if scope.is_empty:
             return DiscoveryResult(paths=(), snapshot_key=hashlib.sha256(b"").hexdigest(), image_count=0, fingerprints=())
 
@@ -57,10 +69,25 @@ class ImageDiscoveryService:
         warning_count = 0
         filtered_count = 0
         total_roots = len(scope.roots)
+        published = set()
+        pending = []
+
+        def photo_found(path, identity):
+            if identity in published or not scope.contains(path):
+                return
+            published.add(identity)
+            pending.append(path)
+            if len(published) == 1 or len(pending) >= 128:
+                on_photo_batch(tuple(pending))
+                pending.clear()
+
+        unavailable_roots: list[str] = []
+        incomplete_roots: list[str] = []
         for root_index, root in enumerate(scope.roots, start=1):
             if callable(cancel_check) and cancel_check():
                 raise Cancelled()
-            if not Path(root).is_dir():
+            if not photo_root_is_available(root):
+                unavailable_roots.append(root)
                 complete = False
                 warning_count += 1
                 if progress_callback:
@@ -74,11 +101,19 @@ class ImageDiscoveryService:
                 progress_callback(value, f"{prefix}: {message}")
 
             result = self.discover_result(
-                root,
+                normalize_scoped_path(root),
                 recursive=recursive,
                 progress_callback=_progress,
                 cancel_check=cancel_check,
+                **({"on_photo": photo_found} if on_photo_batch is not None else {}),
             )
+            if not photo_root_is_available(root):
+                unavailable_roots.append(root)
+                complete = False
+                warning_count += 1
+                continue
+            if not result.complete:
+                incomplete_roots.append(root)
             complete = bool(complete and result.complete)
             warning_count += int(result.warning_count)
             filtered_count += int(result.filtered_count)
@@ -93,6 +128,8 @@ class ImageDiscoveryService:
                     identity = os.path.realpath(path)
                 records_by_identity.setdefault(identity, (path, int(mtime_ns), int(size)))
 
+        if pending:
+            on_photo_batch(tuple(pending))
         records = sorted(records_by_identity.values(), key=lambda item: item[0].casefold())
         payload = "\n".join(f"{path}|{mtime_ns}|{size}" for path, mtime_ns, size in records)
         if progress_callback is not None:
@@ -110,9 +147,14 @@ class ImageDiscoveryService:
             complete=complete,
             warning_count=warning_count,
             filtered_count=filtered_count,
+            unavailable_roots=tuple(unavailable_roots),
+            incomplete_roots=tuple(incomplete_roots),
         )
 
-    def discover_result(self, directory: str, recursive: bool | None = None, progress_callback=None, cancel_check=None) -> DiscoveryResult:
+    def discover_result(
+        self, directory: str, recursive: bool | None = None, progress_callback=None,
+        cancel_check=None, *, on_photo=None,
+    ) -> DiscoveryResult:
         recursive = self.settings.recursive_scan if recursive is None else recursive
         root = Path(directory)
         if not root.exists():
@@ -196,6 +238,8 @@ class ImageDiscoveryService:
                             file_key = identity_key(entry_path, stat)
                             if file_key not in records_by_key:
                                 records_by_key[file_key] = (entry_path, int(stat.st_mtime_ns), int(stat.st_size))
+                                if on_photo is not None:
+                                    on_photo(entry_path, file_key)
                             emit_progress()
                         except OSError:
                             mark_warning()

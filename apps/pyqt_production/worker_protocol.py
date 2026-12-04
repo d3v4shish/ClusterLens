@@ -122,6 +122,7 @@ class ProductionClusterRequest:
     cluster_meaning_model: str = "auto"
     allow_model_downloads: bool = True
     backend_options_by_backend: dict[str, dict[str, object]] = field(default_factory=dict)
+    automatic_grouping: bool = False
 
     def __post_init__(self) -> None:
         modes = _normalize_similarity_modes(self.similarity_modes, self.similarity_mode)

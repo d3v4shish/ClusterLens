@@ -12,7 +12,8 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
-from threading import local
+from threading import Lock, local
+from uuid import uuid4
 from time import monotonic
 from typing import Iterable, Literal
 
@@ -40,6 +41,7 @@ except Exception:  # pragma: no cover
 
 from infra.logging_config import get_logger
 from infra.cancel import raise_if_cancelled
+from infra.performance import SMALL_MACHINE_MAX_DECODE_PIXELS, SMALL_MACHINE_PROFILE, small_machine_memory_pressure
 from infra.atomic_io import atomic_write_text, atomic_write_with
 from infra.runtime import ExecutionPolicy, RuntimeCapabilityService, preload_onnx_cuda_runtime_libraries
 from infra.settings import get_settings
@@ -86,6 +88,8 @@ MAX_FACE_INDEX_PROGRESS_UPDATES = 32
 FACE_INDEX_PROGRESS_MIN_INTERVAL_S = 0.15
 FACE_SCAN_ROW_PREFETCH_CHUNK = 500
 FACE_REVIEW_PAGE_MAX_IMAGES = 500
+SMALL_MACHINE_FACE_REVIEW_MAX_FACES = 2000
+SMALL_MACHINE_FACE_SEARCH_BATCH_ROWS = 128
 FACE_INDEX_MAX_DECODE_QUEUE = 8
 FACE_INDEX_MAX_WRITE_BATCH_IMAGES = 64
 DEEP_FACE_SEARCH_SCORE_BATCH_ROWS = 4096
@@ -1106,6 +1110,8 @@ def resolve_ready_face_pipeline_ids(
     mode: str | None,
     detector_id: str | None,
     embedder_id: str | None,
+    *,
+    saved_cache_dir: Path | None = None,
 ) -> tuple[str, str]:
     """Resolve a detector/embedder preference as one ready, atomic pipeline.
 
@@ -1122,6 +1128,13 @@ def resolve_ready_face_pipeline_ids(
     fallback_embedder = default_face_embedder_id(model_root, mode_id)
     requested_detector = normalize_face_component_id(detector_id, fallback_detector)
     requested_embedder = normalize_face_component_id(embedder_id, fallback_embedder)
+    if saved_cache_dir is not None and mode_id == "human":
+        if requested_detector == BUILTIN_HUMAN_DETECTOR_ID and requested_embedder == BUILTIN_HUMAN_EMBEDDER_ID:
+            filename = "face_search_index.db"
+        else:
+            filename = f"face_search_human_{requested_detector}__{requested_embedder}.db"
+        if (saved_cache_dir / filename).is_file():
+            return requested_detector, requested_embedder
     detectors = {str(bundle.detector_id): bundle for bundle in detector_bundles}
     embedders = {str(bundle.embedder_id): bundle for bundle in embedder_bundles}
 
@@ -1356,6 +1369,7 @@ def _create_onnx_session(
     providers: list[str],
     *,
     allow_cpu_fallback: bool = True,
+    small_machine: bool = False,
 ):
     if ort is None:
         raise RuntimeError("onnxruntime is not installed.")
@@ -1368,8 +1382,17 @@ def _create_onnx_session(
         ordered = ["CPUExecutionProvider"]
     if ordered and ordered[0] == "CUDAExecutionProvider":
         preload_onnx_cuda_runtime_libraries()
+    session_options = None
+    if small_machine:
+        session_options = ort.SessionOptions()
+        session_options.intra_op_num_threads = 1
+        session_options.inter_op_num_threads = 1
+        session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     try:
-        return ort.InferenceSession(str(model_path), providers=ordered)
+        kwargs = {"providers": ordered}
+        if session_options is not None:
+            kwargs["sess_options"] = session_options
+        return ort.InferenceSession(str(model_path), **kwargs)
     except Exception as exc:
         if (
             not allow_cpu_fallback
@@ -1383,7 +1406,10 @@ def _create_onnx_session(
             ordered[0],
             exc,
         )
-        return ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        kwargs = {"providers": ["CPUExecutionProvider"]}
+        if session_options is not None:
+            kwargs["sess_options"] = session_options
+        return ort.InferenceSession(str(model_path), **kwargs)
 
 
 def _xywh_to_xyxy(boxes: np.ndarray) -> np.ndarray:
@@ -1463,6 +1489,32 @@ def _scale_letterboxed_boxes(
     return _clip_xyxy(scaled[:, :4], width=width, height=height)
 
 
+# Named SCRFD exports with this metadata apply the per-head stride inside
+# their ONNX graph. Older InsightFace exports return stride-relative offsets.
+SCRFD_PIXEL_GEOMETRY_REVISION = 1
+
+
+def _scrfd_pixel_export_metadata(session, output_names: list[str]) -> dict[str, str]:
+    get_modelmeta = getattr(session, "get_modelmeta", None)
+    if not callable(get_modelmeta):
+        return {}
+    metadata = dict(get_modelmeta().custom_metadata_map or {})
+    try:
+        strides = json.loads(metadata.get("AncStrides", "[]"))
+        scales = json.loads(metadata.get("AncScales", "[]"))
+    except (ValueError, TypeError):
+        return {}
+    names = set(output_names)
+    if not (
+        isinstance(strides, list) and strides
+        and all(isinstance(stride, int) and stride > 0 for stride in strides)
+        and isinstance(scales, list) and scales
+        and all(f"box_{stride}" in names and f"score_{stride}" in names for stride in strides)
+    ):
+        return {}
+    return metadata
+
+
 def _distance_to_keypoints(anchor_centers: np.ndarray, distance: np.ndarray) -> np.ndarray:
     centers = np.asarray(anchor_centers, dtype=np.float32)
     deltas = np.asarray(distance, dtype=np.float32)
@@ -1508,6 +1560,18 @@ class FaceIndexPerformanceConfig:
     ) -> "FaceIndexPerformanceConfig":
         if profile is None:
             return cls()
+        # Small-machine indexing targets 2-core / 2 GB systems. Keep one
+        # decoded source image and one face crop in flight, and commit every
+        # completed photo before advancing so an interrupted scan resumes
+        # from durable per-photo rows without a large in-memory backlog.
+        if str(getattr(profile, "name", "")).strip().lower() == "small_machine":
+            return cls(
+                decode_workers=1,
+                quality_workers=1,
+                embedding_batch_size=1,
+                write_batch_images=1,
+                max_decoded_images=1,
+            )
         logical_cpus = max(1, int(getattr(profile, "logical_cpu_count", os.cpu_count() or 1) or 1))
         configured_decode = max(1, int(getattr(profile, "thumbnail_workers", 1) or 1))
         configured_quality = max(1, int(getattr(profile, "embedding_preprocess_workers", 1) or 1))
@@ -1563,6 +1627,7 @@ class _DecodedFaceIndexImage:
     mtime_ns: int
     file_size: int
     image: Image.Image | None
+    too_large: bool = False
 
 
 class _FaceIndexWriteConnectionLease:
@@ -1795,7 +1860,7 @@ class FaceLabelAcceptanceBatch:
 
 @dataclass(frozen=True)
 class FaceRegionLabelMutationResult:
-    """The durable rows committed after per-photo metadata writes succeed."""
+    """Committed face labels and, for a local naming batch, its session undo token."""
 
     person: PersonPrototype | None
     affected_refs: tuple[tuple[str, int], ...] = ()
@@ -1803,6 +1868,7 @@ class FaceRegionLabelMutationResult:
     failures: tuple[str, ...] = ()
     skipped_refs: tuple[tuple[str, int], ...] = ()
     cancelled: bool = False
+    undo_token: str = ""
 
 
 @dataclass(frozen=True)
@@ -2534,6 +2600,7 @@ class AnimalFaceDetectionService:
         detector_bundle: FaceDetectorBundle | None = None,
         execution_policy: ExecutionPolicy | None = None,
         runtime_service: RuntimeCapabilityService | None = None,
+        small_machine: bool = False,
     ) -> None:
         self.mode = normalize_face_mode(mode)
         self.mode_label = face_mode_label(self.mode)
@@ -2542,6 +2609,7 @@ class AnimalFaceDetectionService:
         self.runtime_service = runtime_service or RuntimeCapabilityService()
         settings = get_settings()
         self.execution_policy = execution_policy or self.runtime_service.select_policy(settings.preferred_execution_mode)
+        self.small_machine = bool(small_machine)
         self._bundle: FaceDetectorBundle | None = detector_bundle
         self._session = None
         self.display_name = str(getattr(detector_bundle, "display_name", "") or self.detector_id or f"{self.mode}-onnx")
@@ -2678,14 +2746,25 @@ class AnimalFaceDetectionService:
         resized = cv2.resize(source, (new_width, new_height), interpolation=cv2.INTER_LINEAR)
         det_image = np.zeros((input_size[1], input_size[0], 3), dtype=np.uint8)
         det_image[:new_height, :new_width, :] = resized
-        blob = cv2.dnn.blobFromImage(
-            det_image,
-            scalefactor=1.0 / 128.0,
-            size=input_size,
-            mean=(127.5, 127.5, 127.5),
-            swapRB=True,
-        )
         output_names = _session_output_names(session)
+        pixel_export = _scrfd_pixel_export_metadata(session, output_names)
+        if pixel_export:
+            mean = _parse_triplet(json.loads(pixel_export.get("Mean", "[128,128,128]")), key="SCRFD Mean")
+            std = _parse_triplet(json.loads(pixel_export.get("Std", "[127.5,127.5,127.5]")), key="SCRFD Std")
+            if min(std) <= 0:
+                raise ValueError("SCRFD Std must be positive for every channel.")
+            color_mode = str(json.loads(pixel_export.get("ColorMode", '"rgb"'))).lower()
+            pixels = det_image[:, :, ::-1] if color_mode == "bgr" else det_image
+            normalized = (pixels.astype(np.float32) - np.asarray(mean, dtype=np.float32)) / np.asarray(std, dtype=np.float32)
+            blob = np.ascontiguousarray(normalized.transpose(2, 0, 1)[None, ...])
+        else:
+            blob = cv2.dnn.blobFromImage(
+                det_image,
+                scalefactor=1.0 / 128.0,
+                size=input_size,
+                mean=(127.5, 127.5, 127.5),
+                swapRB=True,
+            )
         outputs = session.run(output_names, {_session_input_name(session, ""): blob})
         if not outputs:
             return []
@@ -2719,6 +2798,7 @@ class AnimalFaceDetectionService:
         if use_named_layout:
             feature_strides = sorted(parsed_outputs)
             feature_maps = len(feature_strides)
+            use_kps = all("kps" in group for group in parsed_outputs.values())
         elif len(outputs) in {6, 9}:
             feature_strides = [8, 16, 32]
             feature_maps = 3
@@ -2737,10 +2817,10 @@ class AnimalFaceDetectionService:
             if use_named_layout:
                 group = parsed_outputs.get(int(stride), {})
                 score_map = np.asarray(group.get("score"), dtype=np.float32).reshape(-1)
-                bbox_map = np.asarray(group.get("bbox"), dtype=np.float32) * float(stride)
-                if "kps" in group:
-                    use_kps = True
-                    kps_map = np.asarray(group.get("kps"), dtype=np.float32) * float(stride)
+                distance_multiplier = 1.0 if pixel_export else float(stride)
+                bbox_map = np.asarray(group["bbox"], dtype=np.float32) * distance_multiplier
+                if use_kps:
+                    kps_map = np.asarray(group["kps"], dtype=np.float32) * distance_multiplier
             else:
                 if batched:
                     score_map = np.asarray(outputs[index][0], dtype=np.float32).reshape(-1)
@@ -2935,6 +3015,7 @@ class AnimalFaceDetectionService:
                 Path(bundle.detector_path),
                 providers,
                 allow_cpu_fallback=self.execution_policy.preferred_mode == "auto",
+                small_machine=self.small_machine,
             )
         return self._session
 
@@ -2949,6 +3030,7 @@ class AnimalFaceEmbeddingService:
         embedder_bundle: FaceEmbedderBundle | None = None,
         execution_policy: ExecutionPolicy | None = None,
         runtime_service: RuntimeCapabilityService | None = None,
+        small_machine: bool = False,
     ) -> None:
         self.mode = normalize_face_mode(mode)
         self.mode_label = face_mode_label(self.mode)
@@ -2957,6 +3039,7 @@ class AnimalFaceEmbeddingService:
         self.runtime_service = runtime_service or RuntimeCapabilityService()
         settings = get_settings()
         self.execution_policy = execution_policy or self.runtime_service.select_policy(settings.preferred_execution_mode)
+        self.small_machine = bool(small_machine)
         self._bundle: FaceEmbedderBundle | None = embedder_bundle
         self._session = None
         self.display_name = str(getattr(embedder_bundle, "display_name", "") or self.embedder_id or f"{self.mode}-onnx")
@@ -3032,6 +3115,7 @@ class AnimalFaceEmbeddingService:
                 Path(bundle.embedder_path),
                 providers,
                 allow_cpu_fallback=self.execution_policy.preferred_mode == "auto",
+                small_machine=self.small_machine,
             )
         return self._session
 
@@ -3241,6 +3325,7 @@ class FaceIndexService:
         animal_model_root: str | Path | None = None,
         db_path: str | Path | None = None,
         reset_db: bool = False,
+        store_names_locally: bool = False,
         performance_profile: object | None = None,
         index_performance: FaceIndexPerformanceConfig | None = None,
     ) -> None:
@@ -3249,6 +3334,8 @@ class FaceIndexService:
         self.mode_label = face_mode_label(self.mode)
         self.runtime_service = runtime_service or RuntimeCapabilityService()
         self.execution_policy = execution_policy or self.runtime_service.select_policy(self.settings.preferred_execution_mode)
+        self.performance_profile = performance_profile
+        self.small_machine_profile = str(getattr(performance_profile, "name", "")).strip().lower() == SMALL_MACHINE_PROFILE
         self.index_performance = index_performance or FaceIndexPerformanceConfig.from_performance_profile(
             performance_profile,
             self.execution_policy,
@@ -3296,6 +3383,9 @@ class FaceIndexService:
         if self.rerank_policy not in {item_id for item_id, _label in face_rerank_policy_choices()}:
             self.rerank_policy = "off"
         self.rerank_top_n = max(1, int(rerank_top_n if rerank_top_n is not None else 25))
+        self.store_names_locally = store_names_locally
+        self._local_name_lock = Lock()
+        self._last_local_name_batch = ()
         self._last_pending_face_acceptance_batch: FaceLabelAcceptanceBatch | None = None
         self._recent_migrated_face_paths: set[str] = set()
         self._identity_cache_generation = 0
@@ -3354,6 +3444,7 @@ class FaceIndexService:
                 detector_bundle=detector_bundle,
                 execution_policy=self.execution_policy,
                 runtime_service=self.runtime_service,
+                small_machine=self.small_machine_profile,
             )
             self.detection_service.configure_options(
                 score_threshold=self.detector_score_threshold,
@@ -3376,6 +3467,7 @@ class FaceIndexService:
                 embedder_bundle=embedder_bundle,
                 execution_policy=self.execution_policy,
                 runtime_service=self.runtime_service,
+                small_machine=self.small_machine_profile,
             )
         self.fallback_detection_service = self._build_detector_service(self.fallback_detector_id)
         self.clustering_service = clustering_service or ClusteringService(execution_policy=self.execution_policy)
@@ -3454,6 +3546,7 @@ class FaceIndexService:
                 detector_bundle=detector_bundle,
                 execution_policy=self.execution_policy,
                 runtime_service=self.runtime_service,
+                small_machine=self.small_machine_profile,
             )
         configure_fn = getattr(service, "configure_options", None)
         if callable(configure_fn):
@@ -4006,6 +4099,13 @@ class FaceIndexService:
         connection.execute("PRAGMA journal_mode=WAL;")
         return connection
 
+    def _iter_query_rows(self, query: str, params=(), *, fetch_size: int = 500):
+        """Yield SQLite result rows in bounded batches while retaining the reader."""
+        with self._connect() as connection:
+            cursor = connection.execute(query, params)
+            while rows := cursor.fetchmany(max(1, int(fetch_size))):
+                yield from rows
+
     def prepare_storage_removal(self) -> None:
         """Checkpoint SQLite and release retained caches before file staging.
 
@@ -4311,6 +4411,8 @@ class FaceIndexService:
                 connection.execute("ALTER TABLE face_index ADD COLUMN quality_revision INTEGER NOT NULL DEFAULT 0")
             if "hidden" not in columns:
                 connection.execute("ALTER TABLE face_index ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+            if "name_cleared" not in columns:
+                connection.execute("ALTER TABLE face_index ADD COLUMN name_cleared INTEGER NOT NULL DEFAULT 0")
             if "is_tiny" not in columns:
                 connection.execute("ALTER TABLE face_index ADD COLUMN is_tiny INTEGER NOT NULL DEFAULT 0")
             connection.execute(
@@ -4322,10 +4424,13 @@ class FaceIndexService:
                     face_count INTEGER NOT NULL,
                     image_width INTEGER NOT NULL DEFAULT 0,
                     image_height INTEGER NOT NULL DEFAULT 0,
-                    indexed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    indexed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    geometry_revision INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            if not any(row[1] == "geometry_revision" for row in connection.execute("PRAGMA table_info(face_scan_images)")):
+                connection.execute("ALTER TABLE face_scan_images ADD COLUMN geometry_revision INTEGER NOT NULL DEFAULT 0")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS person_prototypes (
@@ -4490,19 +4595,52 @@ class FaceIndexService:
         except Exception:
             return 0, 0
 
-    def _load_existing_face_scan_rows(self, image_paths: list[str]) -> dict[str, tuple[int, int]]:
+    def _load_existing_face_scan_rows(self, image_paths: list[str]) -> dict[str, tuple[int, int, int]]:
         normalized_paths = [str(path or "").strip() for path in image_paths if str(path or "").strip()]
         if not normalized_paths:
             return {}
-        rows_by_path: dict[str, tuple[int, int]] = {}
+        rows_by_path: dict[str, tuple[int, int, int]] = {}
         with self._connect() as connection:
             for start in range(0, len(normalized_paths), FACE_SCAN_ROW_PREFETCH_CHUNK):
                 chunk = normalized_paths[start : start + FACE_SCAN_ROW_PREFETCH_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
-                query = f"SELECT image_path, mtime_ns, file_size FROM face_scan_images WHERE image_path IN ({placeholders})"
+                query = f"SELECT image_path, mtime_ns, file_size, geometry_revision FROM face_scan_images WHERE image_path IN ({placeholders})"
                 for row in connection.execute(query, chunk).fetchall():
-                    rows_by_path[str(row[0] or "")] = (int(row[1] or 0), int(row[2] or 0))
+                    rows_by_path[str(row[0] or "")] = (int(row[1] or 0), int(row[2] or 0), int(row[3] or 0))
         return rows_by_path
+
+    def _uses_scrfd_pixel_export(self) -> bool:
+        """Check the active detector format before reusing pre-fix scan rows."""
+        detectors = [self.detection_service]
+        if self.detector_policy != "single":
+            detectors.append(getattr(self, "fallback_detection_service", None))
+        for detector in detectors:
+            if not isinstance(detector, AnimalFaceDetectionService):
+                continue
+            bundle = detector._get_bundle()
+            if bundle.backend_family != "scrfd" or not bundle.available:
+                continue
+            session = detector._get_session()
+            if _scrfd_pixel_export_metadata(session, _session_output_names(session)):
+                return True
+        return False
+
+    def _reviewed_face_scan_paths(self) -> set[str]:
+        """Keep human-reviewed regions out of an automatic decoder repair."""
+        with self._connect() as connection:
+            return {
+                str(row[0])
+                for row in connection.execute(
+                    """
+                    SELECT image_path FROM face_labels
+                    UNION SELECT image_path FROM pending_face_labels
+                    UNION SELECT image_path FROM rejected_face_labels
+                    UNION SELECT image_path FROM person_prototype_faces
+                    UNION SELECT cover_image_path FROM person_profiles WHERE cover_image_path <> ''
+                    UNION SELECT image_path FROM face_index WHERE hidden<>0 OR name_cleared<>0
+                    """
+                )
+            }
 
     def _backfill_face_tiny_visibility(self, connection: sqlite3.Connection) -> None:
         revision_row = connection.execute(
@@ -4561,6 +4699,13 @@ class FaceIndexService:
                 ).fetchall()
             ]
             index_map = self._map_face_indexes(old_face_rows, list(records or []))
+            cleared_names = [
+                int(row[0])
+                for row in connection.execute(
+                    "SELECT face_index FROM face_index WHERE image_path=? AND name_cleared=1",
+                    (image_path,),
+                )
+            ]
             label_rows = [
                 (int(row[0]), str(row[1]), float(row[2]))
                 for row in connection.execute(
@@ -4646,6 +4791,10 @@ class FaceIndexService:
                     ],
                 )
             if index_map:
+                connection.executemany(
+                    "UPDATE face_index SET name_cleared=1 WHERE image_path=? AND face_index=?",
+                    [(image_path, index_map[index]) for index in cleared_names if index in index_map],
+                )
                 mapped_labels = [
                     (str(image_path), int(index_map[old_index]), person_name, confidence)
                     for old_index, person_name, confidence in label_rows
@@ -4712,14 +4861,15 @@ class FaceIndexService:
                     )
             connection.execute(
                 """
-                INSERT INTO face_scan_images(image_path, mtime_ns, file_size, face_count, image_width, image_height, indexed_at)
-                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                INSERT INTO face_scan_images(image_path, mtime_ns, file_size, face_count, image_width, image_height, geometry_revision)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(image_path) DO UPDATE SET
                     mtime_ns=excluded.mtime_ns,
                     file_size=excluded.file_size,
                     face_count=excluded.face_count,
                     image_width=excluded.image_width,
                     image_height=excluded.image_height,
+                    geometry_revision=excluded.geometry_revision,
                     indexed_at=CURRENT_TIMESTAMP
                 """,
                 (
@@ -4729,6 +4879,7 @@ class FaceIndexService:
                     int(len(records)),
                     max(0, int(image_width)),
                     max(0, int(image_height)),
+                    SCRFD_PIXEL_GEOMETRY_REVISION,
                 ),
             )
         if not bool(getattr(self._face_index_write_context, "batch_active", False)):
@@ -4937,6 +5088,18 @@ class FaceIndexService:
         include_tiny_faces: bool = True,
         cancel_check=None,
     ) -> list[FaceSearchResult]:
+        if self.small_machine_profile:
+            return self._search_by_embedding_small_machine(
+                query_embedding,
+                min_face_score=min_face_score,
+                top_k=top_k,
+                folder_prefix=folder_prefix,
+                scope_roots=scope_roots,
+                candidate_paths=candidate_paths,
+                exclude=exclude,
+                include_tiny_faces=include_tiny_faces,
+                cancel_check=cancel_check,
+            )
         hits: list[tuple[FaceSearchResult, IndexedFaceRecord]] = []
         exclude = exclude or set()
         folder_prefix = str(folder_prefix or "").strip()
@@ -4998,6 +5161,87 @@ class FaceIndexService:
                 )
             )
         return self._finalize_search_hits(hits, top_k=top_k)
+
+    def _search_by_embedding_small_machine(
+        self,
+        query_embedding: np.ndarray,
+        *,
+        min_face_score: float,
+        top_k: int,
+        folder_prefix: str = "",
+        scope_roots: list[str] | tuple[str, ...] | None = None,
+        candidate_paths: list[str] | None = None,
+        exclude: set[tuple[str, int]] | None = None,
+        include_tiny_faces: bool = True,
+        cancel_check=None,
+    ) -> list[FaceSearchResult]:
+        """Scan a CPU index in small SQLite/matrix batches, retaining only Top-K."""
+        cap = max(1, min(500, int(top_k)))
+        excluded = exclude or set()
+        batch: list[IndexedFaceRecord] = []
+        best: list[tuple[FaceSearchResult, IndexedFaceRecord]] = []
+        seen = 0
+
+        def score_batch(records: list[IndexedFaceRecord]) -> None:
+            nonlocal best
+            if not records:
+                return
+            matrix = np.ascontiguousarray(np.stack([record.embedding for record in records]), dtype=np.float32)
+            scores, compute_info = self.clustering_service.vector_compute.cosine_scores(
+                matrix, query_embedding, normalize=True
+            )
+            for record, raw_score in zip(records, scores):
+                raise_if_cancelled(cancel_check)
+                score = float(raw_score)
+                if score < min_face_score:
+                    continue
+                result = FaceSearchResult(
+                    image_path=record.image_path,
+                    face_index=int(record.face_index),
+                    score=round(score, 6),
+                    phash_distance=-1,
+                    face_bbox=record.face_bbox,
+                    face_confidence=round(record.face_confidence, 6),
+                    model_name=self.model_name,
+                    match_reason=f"{self.mode_label.lower()} face embedding cosine similarity",
+                    person_name=str(record.person_name or ""),
+                    quality_status=str(record.quality_status or "clean"),
+                    quality_reasons=tuple(record.quality_reasons or ()),
+                    hidden=bool(record.hidden),
+                    image_mtime=float(record.image_mtime or 0.0),
+                )
+                best.append((result, record))
+            if len(best) > cap * 2:
+                best = sorted(best, key=lambda item: (-item[0].score, item[0].image_path, item[0].face_index))[:cap]
+            self.last_vector_compute_metrics = {
+                "operation": "face_embedding_search",
+                "candidate_count": seen,
+                "compute_device": compute_info.device,
+                "compute_implementation": compute_info.implementation,
+                "compute_fallback_reason": compute_info.fallback_reason,
+                "matrix_batch_rows": len(records),
+                "matrix_batch_limit": SMALL_MACHINE_FACE_SEARCH_BATCH_ROWS,
+            }
+
+        for record in self._iter_all_records(
+            folder_prefix=folder_prefix,
+            scope_roots=scope_roots,
+            candidate_paths=candidate_paths,
+            include_tiny_faces=include_tiny_faces,
+            cancel_check=cancel_check,
+            batch_rows=SMALL_MACHINE_FACE_SEARCH_BATCH_ROWS,
+        ):
+            raise_if_cancelled(cancel_check)
+            ref = (record.image_path, int(record.face_index))
+            if ref in excluded or not self._quality_allows(record.quality_status, self.search_quality_min):
+                continue
+            batch.append(record)
+            seen += 1
+            if len(batch) >= SMALL_MACHINE_FACE_SEARCH_BATCH_ROWS:
+                score_batch(batch)
+                batch = []
+        score_batch(batch)
+        return self._finalize_search_hits(best, top_k=cap)
 
     def _finalize_search_hits(
         self,
@@ -5062,14 +5306,20 @@ class FaceIndexService:
             self.execution_policy,
         )
 
-    @staticmethod
     def _decode_face_index_image(
+        self,
         image_path: str,
         mtime_ns: int,
         file_size: int,
     ) -> _DecodedFaceIndexImage:
+        too_large = False
         try:
-            image = _open_display_rgb_image(image_path)
+            with Image.open(image_path) as source:
+                too_large = bool(
+                    self.small_machine_profile
+                    and int(source.width) * int(source.height) > SMALL_MACHINE_MAX_DECODE_PIXELS
+                )
+                image = None if too_large else ImageOps.exif_transpose(source).convert("RGB")
         except Exception:
             image = None
         return _DecodedFaceIndexImage(
@@ -5077,6 +5327,7 @@ class FaceIndexService:
             mtime_ns=int(mtime_ns),
             file_size=int(file_size),
             image=image,
+            too_large=too_large,
         )
 
     @staticmethod
@@ -5240,8 +5491,11 @@ class FaceIndexService:
         total_faces = 0
         done = 0
         skipped_unchanged = 0
+        skipped_reviewed = 0
         skipped_disabled = 0
         skipped_unavailable = 0
+        skipped_too_large = 0
+        memory_pressure_reached = False
         total = len(image_paths)
         decoded_count = 0
         detected_count = 0
@@ -5288,8 +5542,11 @@ class FaceIndexService:
                 "images_total": int(total),
                 "faces_indexed": int(total_faces),
                 "skipped_unchanged": int(skipped_unchanged),
+                "skipped_reviewed": int(skipped_reviewed),
+                "skipped_too_large": int(skipped_too_large),
                 "skipped_recognition_disabled": int(skipped_disabled),
                 "skipped_unavailable": int(skipped_unavailable),
+                "memory_pressure": bool(memory_pressure_reached),
                 "decoded_images": int(decoded_count),
                 "detected_images": int(detected_count),
                 "embedded_faces": int(embedded_count),
@@ -5318,6 +5575,12 @@ class FaceIndexService:
 
         cache_started = monotonic()
         existing_scan_rows = self._load_existing_face_scan_rows(image_paths)
+        refresh_geometry = (
+            not force
+            and any(row[2] < SCRFD_PIXEL_GEOMETRY_REVISION for row in existing_scan_rows.values())
+            and self._uses_scrfd_pixel_export()
+        )
+        reviewed_paths = self._reviewed_face_scan_paths() if refresh_geometry else set()
         candidates: list[tuple[str, int, int]] = []
         for image_path in image_paths:
             raise_if_cancelled(cancel_check)
@@ -5329,11 +5592,18 @@ class FaceIndexService:
                 _emit_progress(f"{done}/{total} images, skipped {skipped_unavailable} unavailable")
                 continue
             scan_row = existing_scan_rows.get(str(image_path))
+            needs_repair = refresh_geometry and scan_row is not None and scan_row[2] < SCRFD_PIXEL_GEOMETRY_REVISION
+            if needs_repair and image_path in reviewed_paths:
+                skipped_reviewed += 1
+                done += 1
+                _emit_progress(f"{done}/{total} images, kept {skipped_reviewed} previously reviewed")
+                continue
             if (
-                not bool(force)
+                not force
+                and not needs_repair
                 and scan_row is not None
-                and int(scan_row[0]) == int(stat.st_mtime_ns)
-                and int(scan_row[1]) == int(stat.st_size)
+                and scan_row[0] == stat.st_mtime_ns
+                and scan_row[1] == stat.st_size
             ):
                 skipped_unchanged += 1
                 done += 1
@@ -5457,6 +5727,17 @@ class FaceIndexService:
                     decoded = future.result()
                     stage_seconds["decode"] += monotonic() - decode_started
                     decoded_count += 1
+                    if decoded.too_large:
+                        skipped_too_large += 1
+                        done += 1
+                        _emit_progress(
+                            f"{done}/{total} images, skipped {skipped_too_large} over the small-machine pixel limit"
+                        )
+                        if self.small_machine_profile and small_machine_memory_pressure():
+                            memory_pressure_reached = True
+                            break
+                        _schedule_decodes(decode_executor)
+                        continue
                     image = decoded.image
                     image_width = int(image.width) if image is not None else 0
                     image_height = int(image.height) if image is not None else 0
@@ -5485,7 +5766,14 @@ class FaceIndexService:
                         for face_index, face in enumerate(faces):
                             pending_embeddings.append(_FaceEmbeddingWorkItem(work, face_index, face))
                         _flush_embeddings()
+                    if self.small_machine_profile and small_machine_memory_pressure():
+                        memory_pressure_reached = True
+                        _flush_embeddings(force_flush=True)
+                        _persist_completed(force_flush=True)
+                        break
                     _schedule_decodes(decode_executor)
+                if memory_pressure_reached:
+                    break
             _flush_embeddings(force_flush=True)
             _persist_completed(force_flush=True)
         finally:
@@ -5567,7 +5855,7 @@ class FaceIndexService:
         self._invalidate_identity_caches()
         self._invalidate_ann_index()
 
-    def load_all_records(
+    def _iter_all_records(
         self,
         *,
         folder_prefix: str = "",
@@ -5575,7 +5863,13 @@ class FaceIndexService:
         candidate_paths: list[str] | None = None,
         include_tiny_faces: bool = True,
         include_hidden: bool = False,
-    ) -> list[IndexedFaceRecord]:
+        unlabeled_only: bool = False,
+        after_ref: tuple[str, int] | None = None,
+        limit: int | None = None,
+        batch_rows: int = SMALL_MACHINE_FACE_SEARCH_BATCH_ROWS,
+        cancel_check=None,
+    ):
+        """Yield filtered face rows with bounded SQLite fetch and conversion memory."""
         folder_prefix = str(folder_prefix or "").strip()
         root_scope = PathScope.from_paths(scope_roots) if scope_roots is not None else None
         allowed_paths = self._normalized_path_set(candidate_paths)
@@ -5607,34 +5901,76 @@ class FaceIndexService:
             scope_clause, scope_args = folder_scope_sql("i.image_path", folder_prefix)
             query += f" WHERE {scope_clause}"
             args.extend(scope_args)
-        query += " ORDER BY i.image_path, i.face_index"
-        with self._connect() as connection:
-            rows = connection.execute(query, args).fetchall()
-        records = [
-            IndexedFaceRecord(
-                image_path=row[0],
-                face_index=int(row[1]),
-                face_bbox=tuple(json.loads(row[2])),
-                face_confidence=float(row[3]),
-                embedding=np.frombuffer(row[4], dtype=np.float32).copy(),
-                quality_status=str(row[5] or "clean"),
-                quality_score=float(row[6] or 1.0),
-                quality_reasons=tuple(str(value) for value in json.loads(row[7] or "[]")),
-                person_name=str(row[8] or ""),
-                label_confidence=float(row[9] or 0.0),
-                hidden=bool(row[10] or row[11]),
-                image_mtime=float(row[12] or 0.0) / 1_000_000_000.0,
+        if unlabeled_only:
+            query = self._append_sql_condition(query, "COALESCE(l.person_name, '') = ''")
+        if after_ref is not None:
+            after_path, after_index = str(after_ref[0]), int(after_ref[1])
+            query = self._append_sql_condition(
+                query,
+                "(i.image_path > ? OR (i.image_path = ? AND i.face_index > ?))",
             )
-            for row in rows
-        ]
-        return [
-            record
-            for record in records
-            if (root_scope is None or root_scope.contains(record.image_path))
-            and self._path_in_scope(record.image_path, folder_prefix=folder_prefix, candidate_paths=allowed_paths)
-            and self._face_is_visible(record.face_bbox, include_tiny_faces=include_tiny_faces)
-            and (include_hidden or not bool(record.hidden))
-        ]
+            args.extend((after_path, after_path, after_index))
+        query += " ORDER BY i.image_path, i.face_index"
+        if limit is not None:
+            query += " LIMIT ?"
+            args.append(max(0, int(limit)))
+        batch_size = max(1, int(batch_rows))
+        accepted = 0
+        with self._connect() as connection:
+            cursor = connection.execute(query, args)
+            while rows := cursor.fetchmany(batch_size):
+                for row in rows:
+                    raise_if_cancelled(cancel_check)
+                    record = IndexedFaceRecord(
+                        image_path=str(row[0]),
+                        face_index=int(row[1]),
+                        face_bbox=tuple(json.loads(row[2])),
+                        face_confidence=float(row[3]),
+                        embedding=np.frombuffer(row[4], dtype=np.float32).copy(),
+                        quality_status=str(row[5] or "clean"),
+                        quality_score=float(row[6] or 1.0),
+                        quality_reasons=tuple(str(value) for value in json.loads(row[7] or "[]")),
+                        person_name=str(row[8] or ""),
+                        label_confidence=float(row[9] or 0.0),
+                        hidden=bool(row[10] or row[11]),
+                        image_mtime=float(row[12] or 0.0) / 1_000_000_000.0,
+                    )
+                    if (
+                        (root_scope is None or root_scope.contains(record.image_path))
+                        and self._path_in_scope(record.image_path, folder_prefix=folder_prefix, candidate_paths=allowed_paths)
+                        and self._face_is_visible(record.face_bbox, include_tiny_faces=include_tiny_faces)
+                        and (include_hidden or not bool(record.hidden))
+                    ):
+                        yield record
+                        accepted += 1
+                        if limit is not None and accepted >= max(0, int(limit)):
+                            return
+
+    def load_all_records(
+        self,
+        *,
+        folder_prefix: str = "",
+        scope_roots: list[str] | tuple[str, ...] | None = None,
+        candidate_paths: list[str] | None = None,
+        include_tiny_faces: bool = True,
+        include_hidden: bool = False,
+        unlabeled_only: bool = False,
+        after_ref: tuple[str, int] | None = None,
+        limit: int | None = None,
+        cancel_check=None,
+    ) -> list[IndexedFaceRecord]:
+        """Load filtered face records while bounding transient SQLite batches."""
+        return list(self._iter_all_records(
+            folder_prefix=folder_prefix,
+            scope_roots=scope_roots,
+            candidate_paths=candidate_paths,
+            include_tiny_faces=include_tiny_faces,
+            include_hidden=include_hidden,
+            unlabeled_only=unlabeled_only,
+            after_ref=after_ref,
+            limit=limit,
+            cancel_check=cancel_check,
+        ))
 
     @staticmethod
     def _face_album_group_id(group_kind: str, person_name: str = "") -> str:
@@ -6423,8 +6759,7 @@ class FaceIndexService:
             query += f" {'AND' if has_where else 'WHERE'} image_path IN ({placeholders})"
             args.extend(candidate_sql_paths)
         query += " ORDER BY image_path"
-        with self._connect() as connection:
-            rows = connection.execute(query, args).fetchall()
+        rows = self._iter_query_rows(query, args, fetch_size=FACE_REVIEW_PAGE_MAX_IMAGES)
         records = [
             FaceScanImageRecord(
                 image_path=str(row[0]),
@@ -6567,8 +6902,7 @@ class FaceIndexService:
                 i.image_path,
                 i.face_index
         """
-        with self._connect() as connection:
-            rows = connection.execute(query, args).fetchall()
+        rows = self._iter_query_rows(query, args, fetch_size=FACE_REVIEW_PAGE_MAX_IMAGES)
         scan_state_by_path = {
             record.image_path: record
             for record in self.load_scan_image_records(
@@ -7359,6 +7693,18 @@ class FaceIndexService:
         query_vector = np.asarray(query_embedding, dtype=np.float32).reshape(1, -1)
         norms = np.linalg.norm(query_vector, axis=1, keepdims=True)
         query_vector = query_vector / np.clip(norms, 1e-12, None)
+        if self.small_machine_profile:
+            return self._search_by_embedding_bruteforce(
+                query_vector[0],
+                min_face_score=min_face_score,
+                top_k=min(500, max(1, int(top_k))),
+                folder_prefix=folder_prefix,
+                scope_roots=scope_roots,
+                candidate_paths=candidate_paths,
+                exclude=exclude,
+                include_tiny_faces=include_tiny_faces,
+                cancel_check=cancel_check,
+            )
         if self.clustering_service.vector_compute.cuda_enabled:
             return self._search_by_embedding_bruteforce(
                 query_vector[0],
@@ -7941,6 +8287,138 @@ class FaceIndexService:
             )
         return person
 
+    def _save_local_face_names(self, face_refs, target: str, *, cancel_check=None, only_unlabeled=False) -> FaceRegionLabelMutationResult:
+        """Commit a selection in one transaction and remember its previous names."""
+        records = self._indexed_records_for_refs(face_refs)
+        before = []
+        with self._local_name_lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for record in records:
+                raise_if_cancelled(cancel_check)
+                ref = (record.image_path, int(record.face_index))
+                label = connection.execute(
+                    "SELECT person_name, confidence FROM face_labels WHERE image_path=? AND face_index=?", ref
+                ).fetchone()
+                cleared = connection.execute(
+                    "SELECT name_cleared, bbox_json FROM face_index WHERE image_path=? AND face_index=?", ref
+                ).fetchone()
+                if cleared is None or tuple(json.loads(cleared[1])) != record.face_bbox:
+                    continue
+                if only_unlabeled and label is not None:
+                    continue
+                before.append((ref, record.face_bbox, label, int(cleared[0])))
+                self._set_local_label(connection, ref, (target, 1.0) if target else None, int(not target))
+                connection.execute("DELETE FROM pending_face_labels WHERE image_path=? AND face_index=?", ref)
+            connection.commit()
+            undo_token = uuid4().hex if before else ""
+            if before:
+                self._last_local_name_batch = (undo_token, target, tuple(before))
+        names = {str(label[0]) for _, _, label, _ in before if label}
+        if target:
+            names.add(target)
+        self._refresh_local_name_prototypes(names)
+        person = next((person for person in self.load_person_prototypes() if person.person_name == target), None) if target else None
+        affected = tuple(ref for ref, *_ in before)
+        affected_set = set(affected)
+        skipped = tuple(ref for ref in dict.fromkeys(face_refs) if ref not in affected_set)
+        return FaceRegionLabelMutationResult(person, affected, skipped_refs=skipped, undo_token=undo_token)
+
+    @staticmethod
+    def _set_local_label(connection, ref, label, cleared: int) -> None:
+        if label:
+            connection.execute(
+                """INSERT INTO face_labels(image_path, face_index, person_name, confidence) VALUES (?, ?, ?, ?)
+                ON CONFLICT(image_path, face_index) DO UPDATE SET person_name=excluded.person_name, confidence=excluded.confidence""",
+                (*ref, str(label[0]), float(label[1])),
+            )
+        else:
+            connection.execute("DELETE FROM face_labels WHERE image_path=? AND face_index=?", ref)
+        connection.execute("UPDATE face_index SET name_cleared=? WHERE image_path=? AND face_index=?", (cleared, *ref))
+
+    def _refresh_local_name_prototypes(self, names: set[str]) -> None:
+        self._invalidate_identity_caches()
+        for name in sorted(names):
+            self._reconcile_identity_after_selected_label_change(name, keep_profile=True, allow_low_quality=True)
+        self._invalidate_identity_caches()
+
+    def undo_last_local_face_names(self, *, expected_token: str | None = None) -> int:
+        """Restore the last local batch. A guided caller must still own that batch.
+
+        Return zero if there is no matching batch. The transaction rejects
+        changed face geometry or names before restoring any selected row.
+        """
+        with self._local_name_lock, self._connect() as connection:
+            batch = self._last_local_name_batch
+            if not batch:
+                return 0
+            token, target, before = batch
+            if expected_token is not None and token != expected_token:
+                return 0
+            connection.execute("BEGIN IMMEDIATE")
+            for ref, bbox, _, _ in before:
+                row = connection.execute(
+                    """SELECT i.bbox_json, l.person_name FROM face_index i
+                    LEFT JOIN face_labels l USING(image_path, face_index)
+                    WHERE i.image_path=? AND i.face_index=?""", ref
+                ).fetchone()
+                if row is None or tuple(json.loads(row[0])) != bbox or (row[1] or "") != target:
+                    raise ValueError("These faces changed after naming. Review the current names before editing them.")
+            for ref, _, label, cleared in before:
+                self._set_local_label(connection, ref, label, cleared)
+            connection.commit()
+            self._last_local_name_batch = ()
+        self._refresh_local_name_prototypes({target, *(str(label[0]) for _, _, label, _ in before if label)} - {""})
+        return len(before)
+
+    def preview_face_name_export(self, paths: list[str]) -> tuple[tuple[str, str, tuple], ...]:
+        """Return exact face-region updates and their metadata targets for selected photos."""
+        from app.services.face_region_metadata import FaceRegionMetadataService, FaceRegionUpdate
+
+        metadata = FaceRegionMetadataService()
+        result = []
+        for path in dict.fromkeys(paths):
+            records = self.load_image_faces(path, include_tiny_faces=True)
+            with self._connect() as connection:
+                cleared = {int(row[0]) for row in connection.execute(
+                    "SELECT face_index FROM face_index WHERE image_path=? AND name_cleared=1", (path,)
+                )}
+            selected = [record for record in records if record.person_name or record.face_index in cleared]
+            if not selected:
+                continue
+            width, height = self._image_dimensions(path)
+            updates = []
+            for record in selected:
+                region = metadata.normalized_region_for_bbox(record.face_bbox, (width, height))
+                updates.append(FaceRegionUpdate(region.x, region.y, region.width, region.height, record.person_name or None))
+            sidecar = metadata.sidecar_path_for_image(path)
+            target = sidecar if sidecar.exists() or Path(path).suffix.lower() not in {".jpg", ".jpeg"} else path
+            result.append((path, str(target), tuple(updates)))
+        targets = [Path(target).resolve() for _, target, _ in result]
+        if len(set(targets)) != len(targets):
+            raise ValueError("These photos share an XMP destination. Select one photo for each sidecar.")
+        return tuple(result)
+
+    def export_face_names(self, preview, *, progress=None, cancel_check=None) -> tuple[int, tuple[str, ...]]:
+        """Write a confirmed metadata preview and keep any failures per photo."""
+        from app.services.face_region_metadata import FaceRegionMetadataService
+
+        current = self.preview_face_name_export([path for path, _, _ in preview])
+        if current != preview:
+            raise ValueError("The selected names or metadata destinations changed. Preview the export again.")
+        metadata = FaceRegionMetadataService()
+        succeeded = 0
+        failures: list[str] = []
+        for index, (path, _, updates) in enumerate(preview, start=1):
+            raise_if_cancelled(cancel_check)
+            result = metadata.update(path, updates)
+            if result.succeeded:
+                succeeded += 1
+            else:
+                failures.append(f"{path}: {result.error}")
+            if progress:
+                progress(index * 100 // len(preview), f"Reviewed {index:,} of {len(preview):,} export targets")
+        return succeeded, tuple(failures)
+
     def label_indexed_faces_with_metadata(
         self,
         person_name: str,
@@ -7951,12 +8429,16 @@ class FaceIndexService:
         progress=None,
         cancel_check=None,
     ) -> FaceRegionLabelMutationResult:
-        """Name exact indexed faces after their metadata regions are durable.
+        """Save names through the active People storage policy.
 
-        A metadata failure is intentionally isolated to that photo.  Its face
-        label is not committed, avoiding an internal name that cannot be
-        represented in the selected file/sidecar.
+        Production commits the exact regions to the index. Callers using the
+        legacy write-back policy commit each name after its metadata write.
         """
+
+        if getattr(self, "store_names_locally", False):
+            if not str(person_name or "").strip():
+                raise ValueError("Identity name is required.")
+            return self._save_local_face_names(face_refs, person_name.strip(), cancel_check=cancel_check)
 
         from app.services.face_region_metadata import FaceRegionMetadataService, FaceRegionUpdate
 
@@ -8024,6 +8506,11 @@ class FaceIndexService:
         cancel_check=None,
     ) -> FaceRegionLabelMutationResult:
         """Name only still-unlabeled rows, preserving concurrent edits."""
+        if getattr(self, "store_names_locally", False):
+            if not str(person_name or "").strip():
+                raise ValueError("Identity name is required.")
+            return self._save_local_face_names(face_refs, person_name.strip(), cancel_check=cancel_check, only_unlabeled=True)
+
 
         records = self._indexed_records_for_refs(face_refs)
         eligible = [record for record in records if not str(record.person_name or "").strip()]
@@ -8044,10 +8531,18 @@ class FaceIndexService:
         return replace(result, skipped_refs=tuple(dict.fromkeys((*result.skipped_refs, *skipped))))
 
     def face_region_names_for_paths(self, image_paths: list[str]) -> dict[str, tuple[str, ...]]:
-        """Return names physically stored in XMP/EXIF region metadata."""
+        """Return the names in the active People save location."""
 
         from app.services.face_region_metadata import FaceRegionMetadataService
 
+        if getattr(self, "store_names_locally", False):
+            return {
+                path: tuple(sorted({
+                    record.person_name for record in self.load_image_faces(path, include_tiny_faces=True)
+                    if record.person_name
+                }))
+                for path in image_paths
+            }
         return FaceRegionMetadataService().names_for_paths(image_paths)
 
     def unlabel_indexed_faces_with_metadata(
@@ -8057,6 +8552,9 @@ class FaceIndexService:
         source: str = "manual_selected_faces",
     ) -> FaceRegionLabelMutationResult:
         """Remove names from exactly the selected face regions."""
+        if getattr(self, "store_names_locally", False):
+            return self._save_local_face_names(face_refs, "")
+
 
         from app.services.face_region_metadata import FaceRegionMetadataService, FaceRegionUpdate
 
@@ -8111,6 +8609,13 @@ class FaceIndexService:
             records = self.load_image_faces(image_path, include_tiny_faces=True)
             if not records:
                 continue
+            with self._connect() as connection:
+                cleared = {
+                    int(row[0])
+                    for row in connection.execute(
+                        "SELECT face_index FROM face_index WHERE image_path=? AND name_cleared=1", (image_path,)
+                    )
+                }
             width, height = self._image_dimensions(image_path)
             normalized_records = [metadata.normalized_region_for_bbox(record.face_bbox, (width, height)) for record in records]
             for region in metadata.read(image_path).named_regions:
@@ -8121,7 +8626,7 @@ class FaceIndexService:
                     (
                         item
                         for item, normalized in zip(records, normalized_records)
-                        if normalized == matching and not str(item.person_name or "").strip()
+                        if normalized == matching and item.face_index not in cleared and not str(item.person_name or "").strip()
                     ),
                     None,
                 )
@@ -8175,6 +8680,13 @@ class FaceIndexService:
         action: str,
     ) -> FaceRegionLabelMutationResult:
         """Rename/unlabel one actual metadata name across selected photos."""
+
+        if getattr(self, "store_names_locally", False):
+            if not str(source_name or "").strip():
+                raise ValueError("Choose the current person first.")
+            refs = self._selected_image_face_refs(image_paths, person_name=source_name)
+            return self._save_local_face_names(refs, str(target_name or "").strip())
+
 
         from app.services.face_region_metadata import FaceRegionMetadataService, FaceRegionUpdate
 
@@ -9516,7 +10028,7 @@ class FaceIndexService:
             ).fetchall()
             scan_rows = connection.execute(
                 """
-                SELECT image_path, mtime_ns, file_size, face_count, image_width, image_height, indexed_at
+                SELECT image_path, mtime_ns, file_size, face_count, image_width, image_height, indexed_at, geometry_revision
                 FROM face_scan_images
                 ORDER BY image_path
                 """
@@ -9620,6 +10132,7 @@ class FaceIndexService:
                     "image_width": int(row[4] or 0),
                     "image_height": int(row[5] or 0),
                     "indexed_at": str(row[6] or ""),
+                    "geometry_revision": int(row[7] or 0),
                 }
                 for row in scan_rows
             ],
@@ -9785,15 +10298,16 @@ class FaceIndexService:
             for item in list(payload.get("face_scan_images", []) or []):
                 connection.execute(
                     """
-                    INSERT INTO face_scan_images(image_path, mtime_ns, file_size, face_count, image_width, image_height, indexed_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO face_scan_images(image_path, mtime_ns, file_size, face_count, image_width, image_height, indexed_at, geometry_revision)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(image_path) DO UPDATE SET
                         mtime_ns=excluded.mtime_ns,
                         file_size=excluded.file_size,
                         face_count=excluded.face_count,
                         image_width=excluded.image_width,
                         image_height=excluded.image_height,
-                        indexed_at=excluded.indexed_at
+                        indexed_at=excluded.indexed_at,
+                        geometry_revision=excluded.geometry_revision
                     """,
                     (
                         str(item.get("image_path", "")),
@@ -9803,6 +10317,7 @@ class FaceIndexService:
                         int(item.get("image_width", 0) or 0),
                         int(item.get("image_height", 0) or 0),
                         str(item.get("indexed_at", "") or ""),
+                        min(SCRFD_PIXEL_GEOMETRY_REVISION, int(item.get("geometry_revision", 0) or 0)),
                     ),
                 )
             for identity in list(payload.get("identities", []) or []):
@@ -10736,6 +11251,10 @@ class FaceIndexService:
                     "DELETE FROM face_labels WHERE image_path=? AND face_index=? AND person_name=?",
                     [(image_path, face_index, source) for image_path, face_index in applicable_refs],
                 )
+                if getattr(self, "store_names_locally", False):
+                    connection.executemany(
+                        "UPDATE face_index SET name_cleared=1 WHERE image_path=? AND face_index=?", applicable_refs
+                    )
 
             if source:
                 connection.executemany(
@@ -10762,7 +11281,9 @@ class FaceIndexService:
         self._invalidate_identity_caches()
         return len(applicable_refs)
 
-    def _reconcile_identity_after_selected_label_change(self, person_name: str) -> None:
+    def _reconcile_identity_after_selected_label_change(
+        self, person_name: str, *, keep_profile: bool = False, allow_low_quality: bool = False,
+    ) -> None:
         """Keep one touched identity's search prototype consistent with labels."""
 
         name = str(person_name or "").strip()
@@ -10776,7 +11297,8 @@ class FaceIndexService:
             if has_labels is None:
                 connection.execute("DELETE FROM person_prototype_faces WHERE person_name=?", (name,))
                 connection.execute("DELETE FROM person_prototypes WHERE person_name=?", (name,))
-                connection.execute("DELETE FROM person_profiles WHERE person_name=?", (name,))
+                if not keep_profile:
+                    connection.execute("DELETE FROM person_profiles WHERE person_name=?", (name,))
                 return
             rows = connection.execute(
                 """
@@ -10807,7 +11329,7 @@ class FaceIndexService:
         records: list[IndexedFaceRecord] = []
         for image_path, face_index, _pinned in rows:
             record = self.load_face_record(str(image_path), int(face_index))
-            if record is not None and self._quality_allows(record.quality_status, self.prototype_quality_min):
+            if record is not None and (allow_low_quality or self._quality_allows(record.quality_status, self.prototype_quality_min)):
                 records.append(record)
         if not records:
             return

@@ -39,6 +39,7 @@ class ResponsiveFlowLayout(QLayout):
     def __init__(self, parent=None, *, spacing: int = 6) -> None:
         super().__init__(parent)
         self._items: list[object] = []
+        self.trailing_start: int | None = None
         self.setContentsMargins(0, 0, 0, 0)
         self.setSpacing(max(0, int(spacing)))
 
@@ -88,7 +89,14 @@ class ResponsiveFlowLayout(QLayout):
         point = QPoint(available.x(), available.y())
         line_height = 0
         spacing = max(0, self.spacing())
-        for item in self._items:
+        for index, item in enumerate(self._items):
+            if index == self.trailing_start:
+                widths = [
+                    entry.sizeHint().expandedTo(entry.minimumSize()).width()
+                    for entry in self._items[index:] if not entry.isEmpty()
+                ]
+                width = sum(widths) + spacing * max(0, len(widths) - 1)
+                point.setX(max(point.x(), available.right() + 1 - width))
             if item is None or item.isEmpty():
                 continue
             hint = item.sizeHint().expandedTo(item.minimumSize())

@@ -175,7 +175,26 @@ class SidebarListEntryDelegate(QStyledItemDelegate):
         base = super().sizeHint(option, index)
         _title, subtitle = self._text_parts(index)
         minimum_height = 46 if subtitle else 32
+        if subtitle:
+            styled = QStyleOptionViewItem(option)
+            self.initStyleOption(styled, index)
+            title_font, subtitle_font = self._line_fonts(styled.font)
+            minimum_height = max(
+                minimum_height,
+                QFontMetrics(title_font).height() + QFontMetrics(subtitle_font).height() + 12,
+            )
         return QSize(base.width(), max(base.height(), minimum_height))
+
+    @staticmethod
+    def _line_fonts(font: QFont) -> tuple[QFont, QFont]:
+        title = QFont(font)
+        title.setWeight(QFont.Weight.DemiBold)
+        subtitle = QFont(font)
+        if subtitle.pixelSize() > 0:
+            subtitle.setPixelSize(max(11, subtitle.pixelSize() - 2))
+        else:
+            subtitle.setPointSizeF(max(9.0, subtitle.pointSizeF() - 1.0))
+        return title, subtitle
 
     def paint(self, painter: QPainter, option, index) -> None:  # type: ignore[override]
         title, subtitle = self._text_parts(index)
@@ -191,11 +210,8 @@ class SidebarListEntryDelegate(QStyledItemDelegate):
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, style_option, painter, style_option.widget)
 
         content = style_option.rect.adjusted(10, 5, -10, -5)
-        title_font = QFont(style_option.font)
-        title_font.setWeight(QFont.Weight.DemiBold)
+        title_font, subtitle_font = self._line_fonts(style_option.font)
         title_metrics = QFontMetrics(title_font)
-        subtitle_font = QFont(style_option.font)
-        subtitle_font.setPointSize(max(9, subtitle_font.pointSize() - 1))
         subtitle_metrics = QFontMetrics(subtitle_font)
         selected = bool(style_option.state & QStyle.StateFlag.State_Selected)
         title_color = style_option.palette.highlightedText().color() if selected else QColor(COLORS["text"])

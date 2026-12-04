@@ -256,3 +256,43 @@ def test_reindex_keeps_database_name_when_xmp_conflicts(tmp_path: Path) -> None:
 
     assert service.load_face_record(str(image_path), 0).person_name == "Database Bob"
     assert _service(tmp_path).read(image_path).regions[0].name == "External Alice"
+
+
+def test_people_names_are_local_until_explicit_export_and_unlabel_survives_reindex(tmp_path: Path) -> None:
+    image_path = tmp_path / "people.jpg"
+    Image.new("RGB", (100, 100), "white").save(image_path)
+    path = str(image_path)
+    ref = (path, 0)
+    service = _face_index(tmp_path)
+    service.store_names_locally = True
+    _save_two_indexed_faces(service, image_path)
+    original = image_path.read_bytes()
+
+    named = service.label_indexed_faces_with_metadata("Alice", [ref])
+    assert named.person is not None
+    assert named.affected_refs == (ref,)
+    second_ref = (path, 1)
+    other = service.label_indexed_faces_with_metadata("Beth", [second_ref])
+    assert named.undo_token and other.undo_token != named.undo_token
+    assert service.undo_last_local_face_names(expected_token=named.undo_token) == 0
+    assert service.load_face_record(*second_ref).person_name == "Beth"
+    assert service.undo_last_local_face_names(expected_token=other.undo_token) == 1
+    assert image_path.read_bytes() == original
+    assert service.label_unlabeled_indexed_faces_with_metadata("Beth", [ref]).skipped_refs == (ref,)
+    assert service.load_face_record(*ref).person_name == "Alice"
+
+    preview = service.preview_face_name_export([path])
+    assert preview[0][:2] == (path, path)
+    assert service.export_face_names(preview) == (1, ())
+    assert _service(tmp_path).read(image_path).names == ("Alice",)
+
+    service.unlabel_indexed_faces_with_metadata([ref])
+    assert service.load_face_record(*ref).person_name == ""
+    assert service.undo_last_local_face_names() == 1
+    assert service.load_face_record(*ref).person_name == "Alice"
+    service.unlabel_indexed_faces_with_metadata([ref])
+    _save_two_indexed_faces(service, image_path)
+    reopened = _face_index(tmp_path)
+    assert reopened.import_face_region_names([path]) == 0
+    assert reopened.load_face_record(*ref).person_name == ""
+    assert _service(tmp_path).read(image_path).names == ("Alice",)

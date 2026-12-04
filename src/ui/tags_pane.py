@@ -87,6 +87,15 @@ class TagsPane(QWidget):
         self.status_label = QLabel("Open Tags to load the durable tag library.")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
+        self.storage_note = QLabel(
+            "Tags persist in ClusterLens's local tag database. Tag edits are also mirrored to EXIF metadata when the photo format supports it.",
+            self,
+        )
+        self.storage_note.setObjectName("tagStorageNote")
+        self.storage_note.setAccessibleName("Tag storage and photo metadata")
+        self.storage_note.setWordWrap(True)
+        self.storage_note.setProperty("role", "secondary")
+        layout.addWidget(self.storage_note)
 
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
         splitter.setChildrenCollapsible(False)
@@ -146,7 +155,9 @@ class TagsPane(QWidget):
         photo_heading_row = QHBoxLayout()
         photo_heading_row.addWidget(self.photo_heading, stretch=1)
         self.open_in_gallery_button = QPushButton("Open photos")
-        self.open_in_gallery_button.setToolTip("Open the selected tag's currently loaded photos as the current photo set.")
+        self.open_in_gallery_button.setToolTip(
+            "View the selected tag's currently loaded photos in the shared photo viewer; return to Tags when it closes."
+        )
         self.open_in_gallery_button.setAccessibleName("Open tagged photos")
         self.open_in_gallery_button.setEnabled(False)
         self.open_in_gallery_button.clicked.connect(self._open_tagged_photos_in_gallery)
@@ -183,6 +194,8 @@ class TagsPane(QWidget):
 
         suggestion_row = QHBoxLayout()
         self.suggestion_label = QLabel("Suggestions: select a group.")
+        self.suggestion_label.setWordWrap(True)
+        self.suggestion_label.setAccessibleName("Selected group tags and description")
         self.generate_suggestions_button = QPushButton("Generate suggestions")
         self.apply_suggestions_button = QPushButton("Apply suggestions")
         self.generate_suggestions_button.clicked.connect(self.generate_suggestions_requested.emit)
@@ -204,6 +217,7 @@ class TagsPane(QWidget):
 
     def set_cluster_suggestion_state(self, text: str, *, can_generate: bool, can_apply: bool) -> None:
         self.suggestion_label.setText(str(text))
+        self.suggestion_label.setToolTip(str(text))
         self.generate_suggestions_button.setEnabled(bool(can_generate))
         self.apply_suggestions_button.setEnabled(bool(can_apply and not self._read_only_mode))
 

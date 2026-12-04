@@ -53,6 +53,8 @@ class SourcePane(QWidget):
     refresh_library_root_requested = pyqtSignal(str)
     pause_library_root_requested = pyqtSignal(str)
     remove_library_root_requested = pyqtSignal(str)
+    locate_root_requested = pyqtSignal(str)
+    add_root_requested = pyqtSignal()
     set_library_root_enabled_requested = pyqtSignal(str, bool)
 
     def __init__(self, parent=None) -> None:
@@ -64,6 +66,9 @@ class SourcePane(QWidget):
         self._recent_directories: list[str] = []
         self._library_root_states: dict[str, dict[str, object]] = {}
         self._library_root_jobs: dict[str, str] = {}
+        self._discovered_counts: dict[str, int] = {}
+        self._indexed_counts: dict[str, int] = {}
+        self._unavailable_roots: set[str] = set()
         self._read_only_mode = False
         self._browse_root = "C:/" if os.name == "nt" else "/"
         self._build_ui()
@@ -90,8 +95,8 @@ class SourcePane(QWidget):
 
         header_widget = QWidget(self)
         header = ResponsiveFlowLayout(header_widget, spacing=6)
-        title = QLabel("Roots", self)
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        title = QLabel("Folders", self)
+        title.setStyleSheet("font-weight: bold;")
         self.recent_folders_button = QToolButton(self)
         self.recent_folders_button.setText("Recent")
         self.recent_folders_button.setToolTip("Browse a recently used folder. It does not add the folder as a source.")
@@ -166,8 +171,7 @@ class SourcePane(QWidget):
         draft_actions.addWidget(self.apply_draft_button)
         draft_actions.addWidget(self.discard_draft_button)
         draft_layout.addWidget(self.draft_actions)
-        sources_layout.addWidget(draft_footer)
-        self.tabs.addTab(sources_page, "Sources")
+        self.tabs.addTab(sources_page, "Browse")
 
         catalog_page = QWidget(self.tabs)
         catalog_layout = QVBoxLayout(catalog_page)
@@ -175,18 +179,21 @@ class SourcePane(QWidget):
         catalog_layout.setSpacing(6)
         self.active_roots_list = QListWidget(catalog_page)
         self.active_roots_list.setObjectName("activeRootsList")
-        self.active_roots_list.setAccessibleName("Registered photo roots")
+        self.active_roots_list.setAccessibleName("Photo folder indexing status")
         self.active_roots_list.setMinimumHeight(96)
+        self.active_roots_list.setWordWrap(True)
+        self.active_roots_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.active_roots_list.setToolTip("Active and registered roots. Select one to manage its local Library catalog.")
         self.active_roots_list.itemSelectionChanged.connect(self._refresh_active_root_action_state)
         catalog_layout.addWidget(self.active_roots_list, stretch=1)
 
         catalog_actions = QWidget(catalog_page)
         catalog_action_layout = ResponsiveFlowLayout(catalog_actions, spacing=6)
-        self.library_root_action_button = QPushButton("Register", catalog_actions)
+        self.library_root_action_button = QPushButton("Resume", catalog_actions)
+        self.library_root_action_button.setAccessibleName("Resume folder indexing")
         self.library_root_action_button.setToolTip("Register this active root in Library, or enable or disable its existing catalog.")
         self.library_root_action_button.clicked.connect(self._request_library_root_action)
-        self.refresh_library_root_button = QPushButton("Refresh", catalog_actions)
+        self.refresh_library_root_button = QPushButton("Refresh index", catalog_actions)
         self.refresh_library_root_button.setToolTip("Refresh the selected root's derived Library catalog in a cancellable Job.")
         self.refresh_library_root_button.clicked.connect(self._request_library_root_refresh)
         self.catalog_more_button = QToolButton(catalog_actions)
@@ -194,36 +201,46 @@ class SourcePane(QWidget):
         self.catalog_more_button.setToolTip("More actions for the selected root.")
         self.catalog_more_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.catalog_more_menu = QMenu(self.catalog_more_button)
-        self.pause_library_root_button = self.catalog_more_menu.addAction("Pause refresh")
+        self.pause_library_root_button = self.catalog_more_menu.addAction("Pause indexing")
         self.pause_library_root_button.setToolTip("Cancel the selected root's catalog refresh after the current file.")
         self.pause_library_root_button.triggered.connect(self._request_library_root_pause)
         self.reveal_root_button = self.catalog_more_menu.addAction("Reveal folder")
         self.reveal_root_button.setToolTip("Reveal the selected source folder in the system file manager.")
         self.reveal_root_button.triggered.connect(self._reveal_selected_root)
-        self.remove_library_root_button = self.catalog_more_menu.addAction("Unregister Library catalog")
+        self.remove_library_root_button = self.catalog_more_menu.addAction("Clear local index…")
         self.remove_library_root_button.setToolTip("Remove only the selected root's derived Library records. Source photos are never deleted.")
         self.remove_library_root_button.triggered.connect(self._request_library_root_removal)
+        self.catalog_more_menu.addSeparator()
+        self.storage_action = self.catalog_more_menu.addAction("Storage")
+        self.storage_action.triggered.connect(self.data_home_requested.emit)
         self.catalog_more_button.setMenu(self.catalog_more_menu)
-        self.data_home_button = QPushButton("Storage", catalog_actions)
-        self.data_home_button.setToolTip("Open Storage for managed indexes, previews, models, recovery, backups, and reports.")
-        self.data_home_button.clicked.connect(self.data_home_requested.emit)
+        add_button = QPushButton("Add folder…", catalog_actions)
+        add_button.clicked.connect(self.add_root_requested)
+        self.locate_root_button = QPushButton("Locate…", catalog_actions)
+        self.locate_root_button.clicked.connect(lambda: self.locate_root_requested.emit(self._selected_root_path()))
+        self.remove_scope_button = QPushButton("Deselect", catalog_actions)
+        self.remove_scope_button.setAccessibleName("Remove folder from selection")
+        self.remove_scope_button.setToolTip("Stage removal from the selected folders. The local index is kept.")
+        self.remove_scope_button.clicked.connect(self.remove_selected_active_root)
         self.data_home_label = QLabel("Managed data location is available in Storage.", self)
         self.data_home_label.setVisible(False)
         for button, icon in (
             (self.library_root_action_button, "metadata"),
             (self.refresh_library_root_button, "retry"),
-            (self.data_home_button, "settings"),
         ):
             apply_icon(button, icon)
         for widget in (
+            add_button,
+            self.remove_scope_button,
+            self.catalog_more_button,
+            self.locate_root_button,
             self.library_root_action_button,
             self.refresh_library_root_button,
-            self.catalog_more_button,
-            self.data_home_button,
         ):
             catalog_action_layout.addWidget(widget)
         catalog_layout.addWidget(catalog_actions)
-        self.tabs.addTab(catalog_page, "Catalog")
+        self.tabs.addTab(catalog_page, "Selected folders")
+        layout.addWidget(draft_footer)
 
         # Kept as inert compatibility attributes for older callers.  The Basic
         # organize action now lives beside the photo grid, not in Roots.
@@ -253,7 +270,7 @@ class SourcePane(QWidget):
             action = self.recent_folders_menu.addAction(self._recent_folder_label(path))
             action.setToolTip(path)
             action.triggered.connect(
-                lambda _checked=False, value=path: self.set_selected_directory(value, activate_scope=False)
+                lambda _checked=False, value=path: self._browse_recent_folder(value)
             )
         self.recent_folders_menu.addSeparator()
         remove_menu = self.recent_folders_menu.addMenu("Remove from history")
@@ -264,6 +281,14 @@ class SourcePane(QWidget):
                 lambda _checked=False, value=path: self.recent_folder_remove_requested.emit(value)
             )
         self.recent_folders_menu.addAction("Clear history").triggered.connect(self.recent_folders_clear_requested.emit)
+
+    def _browse_recent_folder(self, path: str) -> None:
+        if path in self._unavailable_roots:
+            self.tabs.setCurrentIndex(1)
+            self.select_root(path)
+        else:
+            self.tabs.setCurrentIndex(0)
+            self.set_selected_directory(path, activate_scope=False)
 
     def populate_drives(self) -> None:
         self.directory_combobox.clear()
@@ -304,7 +329,7 @@ class SourcePane(QWidget):
         self.draft_scope = None
         self.file_model.set_active_scope(self.active_scope)
         self._refresh_draft_ui()
-        self._refresh_active_root_action_state()
+        self._refresh_active_roots_ui()
         self.draft_discarded.emit()
 
     def on_directory_selected(self, index) -> None:
@@ -419,7 +444,7 @@ class SourcePane(QWidget):
             self.draft_scope = scope
             self.file_model.set_active_scope(scope)
             self._refresh_draft_ui()
-            self._refresh_active_root_action_state()
+            self._refresh_active_roots_ui()
             if emit_state:
                 self.state_changed.emit()
             return
@@ -434,7 +459,7 @@ class SourcePane(QWidget):
         suffix = f"\n{str(detail).strip()}" if str(detail).strip() else ""
         self.data_home_label.setText(f"{location}{suffix}")
         self.data_home_label.setToolTip(location)
-        self.data_home_button.setToolTip(f"Open Storage for managed app data at {location}. Source photos are unaffected.")
+        self.storage_action.setToolTip(f"Open the managed app data at {location}.")
 
     def add_active_root(self, directory: str) -> None:
         path = str(directory or "").strip()
@@ -447,7 +472,13 @@ class SourcePane(QWidget):
             self._replace_edit_scope([root for root in self._edit_scope().roots if root != target], emit_state=True)
 
     def remove_selected_active_root(self) -> None:
+        self.begin_edit()
         self.remove_active_root(self._selected_root_path())
+
+    def stage_replacement(self, missing: str, replacement: str) -> None:
+        """Stage a replacement for one selected path in the current draft."""
+        self.begin_edit()
+        self._replace_edit_scope(replacement if root == missing else root for root in self._edit_scope().roots)
 
     def clear_active_roots(self) -> None:
         self._replace_edit_scope((), emit_state=True)
@@ -462,13 +493,14 @@ class SourcePane(QWidget):
     def _refresh_draft_ui(self) -> None:
         scope = self._edit_scope()
         count = len(scope.roots)
-        label = "No sources selected" if not count else f"{count} selected"
-        if self.has_dirty_draft:
-            label += " · unapplied"
+        added = len(set(scope.roots) - set(self.active_scope.roots))
+        removed = len(set(self.active_scope.roots) - set(scope.roots))
+        label = f"{added} to add · {removed} to remove" if self.has_dirty_draft else f"{count} selected"
         self.draft_summary_label.setText(label)
         self.draft_summary_label.setToolTip("\n".join(scope.roots) or "No sources selected")
-        self.apply_draft_button.setText(f"Apply {count} source{'s' if count != 1 else ''}")
-        self.discard_draft_button.setEnabled(self.is_editing)
+        self.apply_draft_button.setText("Apply")
+        self.apply_draft_button.setEnabled(self.has_dirty_draft)
+        self.discard_draft_button.setEnabled(self.has_dirty_draft)
 
     def _refresh_active_roots_ui(self) -> None:
         current = self.active_roots_list.currentItem()
@@ -476,20 +508,31 @@ class SourcePane(QWidget):
         self.active_roots_list.blockSignals(True)
         self.active_roots_list.clear()
         roots = list(self.active_scope.roots)
+        roots.extend(path for path in self._edit_scope().roots if path not in roots)
         roots.extend(path for path in self._library_root_states if path not in roots)
         for root in roots:
             state = self._library_root_states.get(root, {})
-            online = "online" if os.path.isdir(root) else "missing"
-            scope_state = "active" if root in self.active_scope.roots else "catalog only"
-            catalog_state = "not registered"
-            if state:
-                count = int(state.get("photo_count", 0) or 0)
-                catalog_state = f"{count:,} photos" if bool(state.get("enabled", True)) else f"disabled · {count:,} photos"
+            scope_state = "Selected" if root in self.active_scope.roots else "Saved folder"
+            if root in self.active_scope.roots and root not in self._edit_scope().roots:
+                scope_state = "Will remove"
+            elif root not in self.active_scope.roots and root in self._edit_scope().roots:
+                scope_state = "Will add"
+            catalog_state = "Waiting for discovery"
+            count = self._indexed_counts.get(root, int(state.get("photo_count", 0) or 0))
+            has_index = bool(state) or root in self._indexed_counts
+            if has_index:
+                catalog_state = f"{count:,} indexed" if bool(state.get("enabled", True)) else f"Indexing disabled · {count:,} indexed"
             job = self._library_root_jobs.get(root, "")
-            if job:
-                catalog_state = f"{catalog_state} · {job}"
+            if job and job != "Ready":
+                catalog_state = f"{catalog_state} · {job}" if has_index else job
+            if root in self._discovered_counts:
+                catalog_state = f"{self._discovered_counts[root]:,} found · {catalog_state}"
+            if root in self._unavailable_roots:
+                catalog_state = "Unavailable" + (f" · {count:,} indexed locally" if has_index else "")
+            elif scope_state == "Will add":
+                catalog_state = "Waiting for Apply"
             name = os.path.basename(os.path.normpath(root)) or root
-            item = QListWidgetItem(f"{name}\n{scope_state} · {online} · {catalog_state}")
+            item = QListWidgetItem(f"{name}\n{scope_state} · {catalog_state}")
             item.setData(Qt.ItemDataRole.UserRole, root)
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
             detail = f"{root}\nScope: {scope_state}\nLibrary: {catalog_state}"
@@ -499,7 +542,28 @@ class SourcePane(QWidget):
             if root == selected_path:
                 self.active_roots_list.setCurrentItem(item)
         self.active_roots_list.blockSignals(False)
+        if not self.active_roots_list.currentItem() and self.active_roots_list.count():
+            self.active_roots_list.setCurrentRow(0)
         self._refresh_active_root_action_state()
+
+    def set_root_discovery_counts(self, counts: dict[str, int]) -> None:
+        self._discovered_counts = counts
+        self._refresh_active_roots_ui()
+
+    def set_root_indexed_count(self, root: str, count: int) -> None:
+        self._indexed_counts[root] = count
+        self._refresh_active_roots_ui()
+
+    def set_unavailable_roots(self, roots: tuple[str, ...]) -> None:
+        self._unavailable_roots = set(roots)
+        self._refresh_active_roots_ui()
+
+    def select_root(self, path: str) -> None:
+        for row in range(self.active_roots_list.count()):
+            item = self.active_roots_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == path:
+                self.active_roots_list.setCurrentItem(item)
+                break
 
     def set_library_root_states(self, states: list[dict[str, object]]) -> None:
         self._library_root_states = {
@@ -533,13 +597,8 @@ class SourcePane(QWidget):
 
     def _request_library_root_action(self) -> None:
         path = self._selected_root_path()
-        if not path or not self._catalog_mutable():
-            return
-        state = self._library_root_states.get(path)
-        if state is None:
+        if path and self._catalog_mutable():
             self.register_library_root_requested.emit(path)
-        else:
-            self.set_library_root_enabled_requested.emit(path, not bool(state.get("enabled", True)))
 
     def _request_library_root_refresh(self) -> None:
         path = self._selected_root_path()
@@ -548,7 +607,7 @@ class SourcePane(QWidget):
 
     def _request_library_root_pause(self) -> None:
         path = self._selected_root_path()
-        if path and self._catalog_mutable() and path in self._library_root_jobs:
+        if path and self._catalog_mutable():
             self.pause_library_root_requested.emit(path)
 
     def _reveal_selected_root(self) -> None:
@@ -571,20 +630,22 @@ class SourcePane(QWidget):
             blocked_reason = "Read-only safety mode prevents changes to the Library catalog."
         else:
             blocked_reason = ""
-        label = "Register" if state is None else ("Disable" if bool(state.get("enabled", True)) else "Enable")
-        self.library_root_action_button.setText(label)
-        self.library_root_action_button.setEnabled(bool(path) and mutable)
+        status = self._library_root_jobs.get(path, "")
+        paused = status in {"Indexing paused", "Indexing disabled"} or bool(state and not state.get("enabled", True))
+        active = path in self.active_scope.roots
+        unavailable = path in self._unavailable_roots
+        self.locate_root_button.setVisible(unavailable and path in self._edit_scope().roots)
+        self.remove_scope_button.setEnabled(path in self._edit_scope().roots)
+        self.library_root_action_button.setVisible(active and not unavailable and paused and not self.has_dirty_draft)
+        self.library_root_action_button.setEnabled(active and not unavailable and mutable and paused)
+        self.refresh_library_root_button.setVisible(active and not unavailable and not paused and not self.has_dirty_draft)
+        self.refresh_library_root_button.setText("Retry index" if "retry" in status.lower() else "Refresh index")
         self.refresh_library_root_button.setEnabled(
-            bool(state and bool(state.get("enabled", True)) and os.path.isdir(path) and mutable)
+            bool(active and not unavailable and not paused and mutable and not status.startswith(("Indexing metadata", "Finding photos")))
         )
-        self.pause_library_root_button.setEnabled(bool(path and path in self._library_root_jobs and mutable))
-        self.remove_library_root_button.setEnabled(bool(state and mutable))
-        self.reveal_root_button.setEnabled(bool(path and os.path.isdir(path)))
-        self.catalog_more_button.setEnabled(
-            self.pause_library_root_button.isEnabled()
-            or self.remove_library_root_button.isEnabled()
-            or self.reveal_root_button.isEnabled()
-        )
+        self.pause_library_root_button.setEnabled(bool(active and not unavailable and not paused and mutable))
+        self.remove_library_root_button.setEnabled(bool(path and (active or state) and mutable))
+        self.reveal_root_button.setEnabled(bool(path and not unavailable))
         if blocked_reason:
             self.library_root_action_button.setToolTip(blocked_reason)
             self.refresh_library_root_button.setToolTip(blocked_reason)
@@ -592,7 +653,7 @@ class SourcePane(QWidget):
             self.remove_library_root_button.setToolTip(blocked_reason)
         else:
             self.library_root_action_button.setToolTip(
-                "Register this active root in Library, or enable or disable its existing catalog."
+                "Resume building the selected folder's local index."
             )
             self.refresh_library_root_button.setToolTip(
                 "Refresh the selected root's derived Library catalog in a cancellable Job."

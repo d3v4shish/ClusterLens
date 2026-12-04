@@ -385,8 +385,22 @@ class RuntimeCapabilityService:
         )
         return self._cached
 
+    def detect_cpu_onnx(self) -> RuntimeCapabilities:
+        """Inspect installed CPU ONNX support without importing Torch or probing CUDA."""
+        ort = _onnx_runtime_module()
+        if ort is None:
+            return RuntimeCapabilities()
+        try:
+            providers = tuple(str(value) for value in ort.get_available_providers())
+        except Exception:
+            providers = ()
+        return RuntimeCapabilities(
+            onnx_available=True,
+            onnx_version=str(getattr(ort, "__version__", "")),
+            onnx_providers=tuple(value for value in providers if value == "CPUExecutionProvider"),
+        )
+
     def select_policy(self, preferred_mode: str = "auto", refresh: bool = False) -> ExecutionPolicy:
-        capabilities = self.detect(refresh=refresh)
         preferred = str(preferred_mode or "auto").strip().lower()
         if preferred not in {"auto", "cuda", "cpu"}:
             preferred = "auto"
@@ -404,6 +418,7 @@ class RuntimeCapabilityService:
                 reason="Using CPU runtime by preference.",
             )
 
+        capabilities = self.detect(refresh=refresh)
         cuda_onnx_usable = capabilities.has_onnx_cuda and self._onnx_provider_usable(
             "CUDAExecutionProvider",
             refresh=refresh,

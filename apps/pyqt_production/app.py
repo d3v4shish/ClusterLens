@@ -5,17 +5,18 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
+from stat import S_ISREG
 import sys
 from typing import TYPE_CHECKING
 import uuid
 
 from PyQt6 import sip
-from PyQt6.QtCore import QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QSignalBlocker, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence, QShortcut
-from PyQt6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget
 
 from apps.pyqt_production.bootstrap import bootstrap_runtime
-from apps.pyqt_production.first_run import FirstRunSetupDialog
 from apps.pyqt_production.icon_assets import configure_linux_desktop_entry, production_app_icon, production_icon_path
 from apps.pyqt_production.identity import PRODUCTION_DISPLAY_NAME, PRODUCTION_QSETTINGS_ORG, production_settings_store
 from apps.pyqt_production.model_download_controller import ModelDownloadController
@@ -32,17 +33,17 @@ configure_rotating_logging(RUNTIME_LAYOUT)
 install_crash_handlers(RUNTIME_LAYOUT)
 
 from app.selection import SelectionTarget  # noqa: E402
-from app.path_scope import PathScope  # noqa: E402
+from app.path_scope import PathScope, normalized_path_is_within_scope  # noqa: E402
 from app.services.cache_maintenance import CacheClearResult, CacheMaintenanceService, RuntimeStorageSummary  # noqa: E402
 from app.services.data_home import DataHomeManager  # noqa: E402
-from app.services.discovery import ImageDiscoveryService  # noqa: E402
+from app.services.discovery import ImageDiscoveryService, photo_root_is_available  # noqa: E402
 from app.services.cluster_explanations import ClusterExplanation  # noqa: E402
 from app.services.cluster_context import VisionLanguageSettings  # noqa: E402
 from app.services.cluster_meanings import ClusterMeaning  # noqa: E402
-from app.services.clustering_options import model_label, normalize_clustering_backends, normalize_embedding_models  # noqa: E402
+from app.services.clustering_options import MODEL_DISPLAY_NAMES, model_label, normalize_clustering_backends, normalize_embedding_models  # noqa: E402
 from app.services.face_model_installer import FaceModelInstaller  # noqa: E402
 from app.services.face_storage_recovery import FaceStorageRemovalService  # noqa: E402
-from app.services.model_assets import MODEL_SOURCE_LABELS, TEXT_MODEL_ORDER, ModelAssetService, ModelDownloadPlan  # noqa: E402
+from app.services.model_assets import MODEL_DOWNLOAD_ESTIMATE_MIB, MODEL_SOURCE_LABELS, TEXT_MODEL_ORDER, ModelAssetService, ModelDownloadPlan  # noqa: E402
 from app.services.model_downloads import ModelDownloadItem, ModelDownloadService, normalize_model_download_items  # noqa: E402
 from app.services.image_tags import ClusterTagSummary, ImageTagService  # noqa: E402
 from app.services.saved_searches import SavedSearchService  # noqa: E402
@@ -50,13 +51,27 @@ from app.services.photo_metadata import PhotoMetadataService  # noqa: E402
 from app.services.library_catalog import LibraryCatalogService  # noqa: E402
 from app.services.source_admission import SourceAdmissionPolicy  # noqa: E402
 from app.services.startup_readiness import StartupReadinessReport, inspect_startup_readiness  # noqa: E402
-from infra.performance import apply_performance_overrides, detect_system_resources, select_performance_profile  # noqa: E402
+from infra.performance import (
+    CUSTOM_BUDGET_KEYS,
+    CUSTOM_PROFILE,
+    ResourceBudgets,
+    resource_usage_bytes,
+    linux_memory_ceiling_bytes,
+    set_active_resource_budgets,
+    SMALL_MACHINE_MAX_DECODE_PIXELS,
+    SMALL_MACHINE_PROFILE,
+    SMALL_MACHINE_THUMBNAIL_BYTES,
+    apply_performance_overrides,
+    detect_system_resources,
+    select_performance_profile,
+)  # noqa: E402
 from infra.cancel import Cancelled  # noqa: E402
 from infra.qt_diagnostics import install_qt_message_handler  # noqa: E402
 from infra.runtime import ExecutionPolicy, RuntimeCapabilityService  # noqa: E402
 from infra.settings import get_production_settings_registry, get_settings  # noqa: E402
 from ui.cluster_pane import ClusterPane  # noqa: E402
-from ui.common import KeyboardTabBar  # noqa: E402
+from ui.common import KeyboardTabBar, ResponsiveFlowLayout  # noqa: E402
+from ui.count_copy import counted  # noqa: E402
 from ui.error_mbox import confirmBox, errorBox, infoBox  # noqa: E402
 from ui.footer_bar import WorkspaceFooter  # noqa: E402
 from ui.gallery_pane import GalleryPane  # noqa: E402
@@ -72,7 +87,7 @@ from ui.recent_folders import RecentFolderHistory  # noqa: E402
 from ui.runtime_widgets import RuntimeBadge  # noqa: E402
 from ui.tags_pane import TagsPane  # noqa: E402
 from ui.icons import apply_icon  # noqa: E402
-from ui.theme import apply_app_density, install_theme_manager  # noqa: E402
+from ui.theme import COLORS, apply_app_density, install_theme_manager  # noqa: E402
 
 
 configure_rotating_logging(RUNTIME_LAYOUT, force=True)
@@ -211,6 +226,17 @@ def _face_search_api():
     return _FACE_SEARCH_MODULE
 
 
+def _cache_volume_free_bytes(path: str | Path) -> int:
+    """Return current free bytes on the managed cache volume, or zero if unknown."""
+    candidate = Path(path).expanduser()
+    while not candidate.exists() and candidate.parent != candidate:
+        candidate = candidate.parent
+    try:
+        return max(0, int(shutil.disk_usage(candidate).free))
+    except OSError:
+        return -1
+
+
 @dataclass(frozen=True)
 class ClusterTagContextPayload:
     image_tags_by_path: dict[str, tuple[str, ...]]
@@ -224,6 +250,10 @@ class PreparedRunPayload:
     run_origin: str
     discovered_count: int
     matched_count: int
+    available_memory_bytes: int = 0
+    logical_cpu_count: int = 0
+    cache_free_bytes: int = -1
+    unavailable_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -256,8 +286,10 @@ class PhotoSetRoute:
 
 class ProductionClusterApp(QMainWindow):
     face_storage_cleared = pyqtSignal()
+    photo_discovery_batch = pyqtSignal(int, object)
+    shutdown_completed = pyqtSignal()
 
-    def __init__(self, runtime_layout: RuntimeLayout):
+    def __init__(self, runtime_layout: RuntimeLayout, *, small_machine: bool = False):
         super().__init__()
         self._is_shutting_down = False
         self._close_pending = False
@@ -279,6 +311,13 @@ class ProductionClusterApp(QMainWindow):
         self.settings = get_settings()
         self.settings_registry = get_production_settings_registry()
         self.settings_store = production_settings_store()
+        self._small_machine_override = bool(small_machine)
+        self._resource_budgets = self._read_custom_budgets()
+        self._original_cpu_affinity = None
+        self._limited_cpu_count = None
+        self._apply_custom_cpu_limit()
+        set_active_resource_budgets(self._resource_budgets)
+        self._small_face_probe_requested = False
         self.face_storage_cleared.connect(self._on_face_storage_cleared)
         app_instance = QApplication.instance()
         self.theme_manager = install_theme_manager(app_instance, self.settings_store) if app_instance is not None else None
@@ -289,6 +328,8 @@ class ProductionClusterApp(QMainWindow):
             self.job_manager,
             self,
             gpu_policy=self._gpu_conflict_policy(),
+            cpu_capacity=self._scheduled_cpu_capacity(),
+            io_capacity=self._resource_budgets.jobs or (1 if self._small_machine_enabled() else 2),
         )
         self.work_coordinator.gpu_conflict_requested.connect(self._show_gpu_conflict_choice)
         self.work_coordinator.job_finished.connect(self._on_coordinated_process_finished)
@@ -307,6 +348,7 @@ class ProductionClusterApp(QMainWindow):
         self.model_asset_service = ModelAssetService(runtime_model_assets_dir=runtime_layout.model_assets_dir)
         self.session_controller = ClusteringSessionController(runtime_layout, self)
         self.session_controller.result_transform = _prepare_clustering_result_payload
+        self.session_controller.resource_budgets = self._resource_budgets
         self.session_controller.set_keep_worker_warm(self._keep_worker_warm())
         self.model_download_controller = ModelDownloadController(runtime_layout, self)
         self.cluster_data: dict[str, dict[int, list[str]]] = {}
@@ -345,6 +387,7 @@ class ProductionClusterApp(QMainWindow):
         self._storage_clear_thread = None
         self._post_install_model_job = None
         self._post_install_model_thread = None
+        self._download_workspaces = {"organize", "people"}
         self._model_download_job_id: int | None = None
         self._pending_model_download_run: tuple[ProductionClusterRequest, str] | None = None
         self._active_post_install_model_name: str | None = None
@@ -354,20 +397,25 @@ class ProductionClusterApp(QMainWindow):
         self._faces_init_scheduled = False
         self._faces_init_generation = 0
         self._faces_reload_pending = False
+        self._guided_review_requested = False
+        self._managed_person_request = ""
         self._faces_focus_search_pending = False
         self._pending_photo_face_tool_requests: list[tuple[object, object]] = []
-        self._pending_post_install_model_name: str | None = None
         self._last_storage_summary: RuntimeStorageSummary | None = None
         self._active_job_id: int | None = None
+        self._large_run_cpu_only_requested = False
         self._clustering_mode = "basic"
         self._faces_mode = "basic"
         self._active_workspace = "clustering"
         self._workspace_sections = {
-            "library": "timeline",
+            "library": self.settings_store.value("workspace/library_section", "all_photos", type=str),
             "organize": "photos",
             "people": "people",
-            "tools": "duplicates",
+            "tools": self.settings_store.value("workspace/tools_section", "duplicates", type=str),
         }
+        if self._workspace_sections["library"] == "albums":
+            self._workspace_sections["library"] = "search"
+            self.settings_store.setValue("workspace/library_section", "search")
         self._updating_workspace_subnav = False
         self._people_workspace_state = self._load_people_workspace_state()
         restored_people_route = str(self._people_workspace_state.get("active_route", "") or "").strip().lower()
@@ -379,6 +427,7 @@ class ProductionClusterApp(QMainWindow):
         if self._pending_people_section != "people":
             self._workspace_sections["people"] = self._pending_people_section
         self._gallery_paths: list[str] = []
+        self._active_grouping_target: tuple[str, ...] = ()
         self._gallery_snapshot_key = ""
         self._gallery_discovery_generation = 0
         self._gallery_discovery_job = None
@@ -388,6 +437,10 @@ class ProductionClusterApp(QMainWindow):
         self._pending_face_review_paths: tuple[str, ...] = ()
         self._active_cluster_directory = ""
         self._active_cluster_scope_signature = ""
+        self._active_cluster_roots: tuple[str, ...] = ()
+        self._active_submitted_photo_count = 0
+        self._advanced_folder_target = ""
+        self._grouping_folder_caption = ""
         self._scope_editor_pinned = False
         self._empty_scope_drawer_dismissed = False
         self._pane_visibility = {"source": True, "controls": True, "details": True}
@@ -421,10 +474,14 @@ class ProductionClusterApp(QMainWindow):
         self._startup_readiness_job_id: int | None = None
         self._startup_readiness_generation = 0
         self._startup_readiness_error = ""
+        self._readiness_clustering_models: tuple[str, ...] = ()
         self._main_gallery_context_overrides: dict[str, dict[str, object]] = {}
         self._startup_check_timer = QTimer(self)
         self._startup_check_timer.setSingleShot(True)
         self._startup_check_timer.timeout.connect(self._post_startup_checks)
+        self._clustering_options_readiness_timer = QTimer(self)
+        self._clustering_options_readiness_timer.setSingleShot(True)
+        self._clustering_options_readiness_timer.timeout.connect(self._check_changed_clustering_models)
         # Own the deferred startup callback so closeEvent can cancel it.  A
         # bare QTimer.singleShot() retains its bound method after a disposable
         # test window has closed, which can start maintenance against a
@@ -432,12 +489,14 @@ class ProductionClusterApp(QMainWindow):
         self._startup_maintenance_timer = QTimer(self)
         self._startup_maintenance_timer.setSingleShot(True)
         self._startup_maintenance_timer.timeout.connect(self._start_startup_maintenance)
-        self._post_install_timer = QTimer(self)
-        self._post_install_timer.setSingleShot(True)
-        self._post_install_timer.timeout.connect(self._run_pending_post_install_model_download)
         self._text_scale_reflow_timer = QTimer(self)
         self._text_scale_reflow_timer.setSingleShot(True)
         self._text_scale_reflow_timer.timeout.connect(self._apply_text_scale_reflow)
+        self._folder_probe_job = None
+        self._folder_probe_thread = None
+        self._folder_probe_timer = QTimer(self)
+        self._folder_probe_timer.setInterval(2500)
+        self._folder_probe_timer.timeout.connect(self._check_photo_folder_availability)
         self._build_ui()
         self._connect_signals()
         self._refresh_recent_folder_menus()
@@ -590,6 +649,8 @@ class ProductionClusterApp(QMainWindow):
             _cleanup()
             self._refresh_footer_storage_usage()
             self._start_model_storage_recovery()
+            if self._resource_budgets.thumbnail_mib:
+                self._queue_thumbnail_budget_prune()
             if self._active_workspace == "names" and self.names_pane is None:
                 self._start_names_workspace_load()
             elif self._active_workspace == "faces" and self.faces_pane is None:
@@ -732,28 +793,106 @@ class ProductionClusterApp(QMainWindow):
         layout.addWidget(self._build_toolbar())
 
         self.scope_strip = QWidget(central)
-        scope_layout = QHBoxLayout(self.scope_strip)
-        scope_layout.setContentsMargins(8, 4, 8, 4)
-        scope_layout.setSpacing(8)
+        self.workspace_subnav_row = self.scope_strip
+        subnav_layout = ResponsiveFlowLayout(self.workspace_subnav_row, spacing=8)
         self.scope_summary_label = QLabel("No active roots", self.scope_strip)
         self.scope_summary_label.setObjectName("workspaceScopeSummary")
+        self.scope_summary_label.setAccessibleName("Current photo folders")
         self.scope_summary_label.setToolTip("Shared photo-root scope for Library, Organize, People, and Tools. Active roots include all descendants.")
         self.scope_summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.edit_roots_button = QPushButton("Edit roots", self.scope_strip)
-        self.edit_roots_button.setToolTip("Show the shared root picker. Selecting roots does not scan, catalog, or modify photos.")
+        self.add_folder_button = QPushButton("Add folder…", self.scope_strip)
+        self.add_folder_button.setToolTip("Include another photo folder in all four workspaces.")
+        self.add_folder_button.clicked.connect(self._add_photo_folder)
+        self.edit_roots_button = QPushButton("Manage folders", self.scope_strip)
+        self.scope_summary_label.setMinimumHeight(self.edit_roots_button.sizeHint().height())
+        self.edit_roots_button.setToolTip("Choose folders and manage their local indexes.")
         self.edit_roots_button.clicked.connect(self._edit_active_roots)
-        scope_layout.addWidget(QLabel("Scope:", self.scope_strip))
-        scope_layout.addWidget(self.scope_summary_label, stretch=1)
-        scope_layout.addWidget(self.edit_roots_button)
-        layout.addWidget(self.scope_strip)
-
-        self.workspace_subnav = KeyboardTabBar(central)
+        self.locate_photo_folder_button = QPushButton("Locate folder…", self.scope_strip)
+        self.locate_photo_folder_button.clicked.connect(lambda: self._locate_missing_photo_folder())
+        self.locate_photo_folder_button.hide()
+        self._unavailable_photo_roots: tuple[str, ...] = ()
+        self._latest_photo_discovery_job_id: int | None = None
+        self._last_recovery_operation_id = ""
+        self.recover_operation_button = QPushButton("Recover last operation", self.scope_strip)
+        self.recover_operation_button.clicked.connect(
+            lambda: self.open_settings_dialog("Safety & Recovery", operation_id=self._last_recovery_operation_id)
+        )
+        self.recover_operation_button.hide()
+        self.performance_badge = QPushButton(self.scope_strip)
+        self.performance_badge.setObjectName("performanceProfileBadge")
+        self.performance_badge.installEventFilter(self)
+        self.performance_badge.setProperty("kind", "secondary")
+        self.performance_badge.clicked.connect(lambda: self.open_settings_dialog("Performance"))
+        self.performance_badge.hide()
+        self.workspace_subnav = KeyboardTabBar(self.workspace_subnav_row)
         self.workspace_subnav.setObjectName("workspaceSubnavigation")
         self.workspace_subnav.setAccessibleName("Current workspace sections")
         self.workspace_subnav.setExpanding(False)
         self.workspace_subnav.setDrawBase(False)
         self.workspace_subnav.currentChanged.connect(self._on_workspace_subnav_changed)
-        layout.addWidget(self.workspace_subnav)
+        subnav_layout.addWidget(self.workspace_subnav)
+        self.organize_options_button.setToolTip("Open Organize task options, including grouping algorithms and model settings.")
+        self.people_options = QToolButton(self.workspace_subnav_row)
+        self.people_options.setText("Options")
+        self.people_options.setAccessibleName("People options")
+        self.people_options.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.people_options_menu = QMenu(self.people_options)
+        self.people_options_menu.aboutToShow.connect(self._populate_people_options)
+        self.people_options.setMenu(self.people_options_menu)
+        self.people_options.hide()
+        subnav_layout.addWidget(self.people_options)
+        for control in (
+            self.scope_summary_label, self.locate_photo_folder_button, self.add_folder_button,
+            self.edit_roots_button, self.performance_badge, self.recover_operation_button,
+        ):
+            subnav_layout.addWidget(control)
+        self.workspace_subnav.tabBarClicked.connect(self._open_current_main_tab)
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Space):
+            shortcut = QShortcut(QKeySequence(key), self.workspace_subnav)
+            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            shortcut.activated.connect(lambda: self._open_current_main_tab(self.workspace_subnav.currentIndex()))
+        QWidget.setTabOrder(self.workspace_subnav, self.people_options)
+        layout.addWidget(self.workspace_subnav_row)
+
+        self.workflow_notice = QWidget(central)
+        self.workflow_notice.setObjectName("workflowReadinessNotice")
+        workflow_notice_layout = QVBoxLayout(self.workflow_notice)
+        workflow_notice_layout.setContentsMargins(8, 0, 8, 0)
+        self.workflow_notice_label = QLabel(self.workflow_notice)
+        self.workflow_notice_label.setObjectName("workflowNoticeMessage")
+        self.workflow_notice_label.setWordWrap(True)
+        self.workflow_notice_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.workflow_notice_actions = QWidget(self.workflow_notice)
+        self.workflow_notice_actions_layout = ResponsiveFlowLayout(self.workflow_notice_actions, spacing=6)
+        self.workflow_notice_button = QPushButton(self.workflow_notice)
+        self.workflow_notice_button.clicked.connect(self._open_workflow_readiness_action)
+        self.workflow_notice_actions_layout.addWidget(self.workflow_notice_button)
+        self.face_download_button = QPushButton("Download face models…", self.workflow_notice)
+        self.face_download_button.clicked.connect(lambda: self._open_face_model_settings_for_pending_detect("install_recommended_faces"))
+        self.face_files_button = QPushButton("Use existing models…", self.workflow_notice)
+        self.face_files_button.clicked.connect(lambda: self._open_face_model_settings_for_pending_detect("choose_face_models"))
+        for button in (self.face_download_button, self.face_files_button):
+            button.hide()
+            self.workflow_notice_actions_layout.addWidget(button)
+        workflow_notice_layout.addWidget(self.workflow_notice_label)
+        workflow_notice_layout.addWidget(self.workflow_notice_actions)
+        self.workflow_notice.hide()
+        layout.addWidget(self.workflow_notice)
+        self.task_download_row = QWidget(central)
+        download_layout = QHBoxLayout(self.task_download_row)
+        download_layout.setContentsMargins(8, 0, 8, 0)
+        self.task_download_label = QLabel(self.task_download_row)
+        self.task_download_progress = QProgressBar(self.task_download_row)
+        self.task_download_progress.setAccessibleName("Model download progress")
+        download_layout.addWidget(self.task_download_label)
+        download_layout.addWidget(self.task_download_progress, stretch=1)
+        self.task_download_row.hide()
+        layout.addWidget(self.task_download_row)
+
+        from apps.pyqt_production.people_workflow import PeopleWorkflow
+
+        self.people_workflow = PeopleWorkflow(self)
+        layout.addWidget(self.people_workflow)
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.main_splitter.setChildrenCollapsible(False)
@@ -775,22 +914,13 @@ class ProductionClusterApp(QMainWindow):
         clustering_layout.setContentsMargins(0, 0, 0, 0)
         clustering_layout.setSpacing(6)
 
-        self.organize_mode_bar = QWidget(self.clustering_workspace)
-        organize_mode_layout = QHBoxLayout(self.organize_mode_bar)
-        organize_mode_layout.setContentsMargins(8, 0, 8, 0)
-        organize_mode_layout.setSpacing(6)
-        self.mode_selector.setParent(self.organize_mode_bar)
-        self.mode_selector.setToolTip("Basic keeps the photo-first workflow; Advanced reveals clustering controls and comparison details.")
-        organize_mode_layout.addWidget(self.mode_selector)
-        organize_mode_layout.addStretch(1)
-        clustering_layout.addWidget(self.organize_mode_bar)
-
         self.clustering_splitter = QSplitter(Qt.Orientation.Horizontal, self.clustering_workspace)
         self.clustering_splitter.setChildrenCollapsible(False)
         self.clustering_splitter.setHandleWidth(6)
         clustering_layout.addWidget(self.clustering_splitter, stretch=1)
 
         self.clustering_pane = ClusteringOptionsPane(self, option_scope="production")
+        self.clustering_pane.run_actions_row.hide()
         self.gallery_pane = GalleryPane(self)
         self.gallery_pane.configure_jobs(self.job_manager, self.work_coordinator, origin="Organize")
         self.cluster_pane = ClusterPane(self)
@@ -836,7 +966,7 @@ class ProductionClusterApp(QMainWindow):
         # so every photo route has one predictable destination.
         self.clustering_gallery_stack = QStackedWidget(self.clustering_workspace)
         self.clustering_gallery_stack.setObjectName("clusteringGalleryStack")
-        self.photo_gallery = SectionedGallery(self.clustering_gallery_stack)
+        self.photo_gallery = SectionedGallery(self.clustering_gallery_stack, compact_toolbar=True)
         self.photo_gallery.set_job_manager(
             self.job_manager,
             origin="Organize",
@@ -853,11 +983,47 @@ class ProductionClusterApp(QMainWindow):
         self.clustering_gallery_stack.addWidget(self.gallery_pane)
         self.clustering_splitter.insertWidget(1, self.clustering_gallery_stack)
 
+        toolbar = self.photo_gallery.toolbar_widget
+        toolbar_layout = toolbar.layout()
+        self.organize_view_button = QToolButton(toolbar)
+        self.organize_view_button.setText("View")
+        self.organize_view_button.setAccessibleName("Organize view options")
+        self.organize_view_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.organize_view_menu = QMenu(self.organize_view_button)
+        self.organize_view_button.setMenu(self.organize_view_menu)
+        self.expand_groups_action = self.organize_view_menu.addAction("Expand all", self.photo_gallery.expand_all_sections)
+        self.collapse_groups_action = self.organize_view_menu.addAction("Collapse all", self.photo_gallery.collapse_all_sections)
+        self.organize_view_separator = self.organize_view_menu.addSeparator()
+        self.organize_groups_action = self.organize_view_menu.addAction("Show group list")
+        self.organize_groups_action.triggered.connect(
+            lambda: self._set_pane_visible("details", not self._pane_visibility["details"])
+        )
+        self.organize_basic_action = self.organize_view_menu.addAction("Basic view", lambda: self.set_clustering_mode("basic"))
+        self.organize_folder_label = QLabel(toolbar)
+        self.organize_folder_label.setMaximumWidth(200)
+        self.organize_folder_picker = QComboBox(toolbar)
+        self.organize_folder_picker.setAccessibleName("Folders to group")
+        self.organize_folder_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.organize_folder_picker.setMinimumContentsLength(len("All selected folders"))
+        self.organize_folder_picker.currentIndexChanged.connect(self._choose_organize_folder_target)
+        self.advanced_group_button = QPushButton("Group photos", toolbar)
+        self.advanced_group_button.setProperty("kind", "primary")
+        self.advanced_group_button.clicked.connect(self.run_clustering)
+        for widget in (
+            self.organize_view_button, self.organize_options_button, self.organize_folder_label,
+            self.organize_folder_picker, self.advanced_group_button, self.photo_gallery.organize_button,
+        ):
+            toolbar_layout.addWidget(widget)
+        self.photo_gallery._set_group_bar_focus_order()
+        self.photo_gallery.organize_button.setProperty("kind", "primary")
+        self.photo_gallery.table.model().modelReset.connect(self._sync_organize_view_menu)
+        clustering_layout.insertWidget(0, toolbar)
+
         self.faces_placeholder = self._build_faces_placeholder()
         self.names_placeholder = self._build_names_placeholder()
         self.tags_pane = TagsPane(
             self.image_tag_service,
-            lambda: self.source_pane.active_scope,
+            self._available_photo_scope,
             self.workspace_stack,
             job_manager=self.job_manager,
             work_coordinator=self.work_coordinator,
@@ -865,7 +1031,7 @@ class ProductionClusterApp(QMainWindow):
         self.tags_pane.gallery.metadata_service = self.photo_metadata_service
         self.tags_pane.set_read_only_mode(self._read_only_mode())
         self.library_pane = LibraryPane(
-            lambda: self.source_pane.active_scope,
+            self._available_photo_scope,
             lambda: self.face_service_global,
             self.workspace_stack,
             catalog=LibraryCatalogService(source_admission_policy=self._source_admission_policy()),
@@ -875,6 +1041,7 @@ class ProductionClusterApp(QMainWindow):
             context_settings_changed=self._save_library_context_settings,
             timeline_date_preferences_provider=self._library_timeline_date_preferences,
             timeline_date_preferences_changed=self._save_library_timeline_date_preferences,
+            index_settings=self.settings_store,
         )
         self.library_pane.context_auto.setChecked(self._library_auto_context_enabled())
         self.library_pane.configure_photo_tools(
@@ -916,28 +1083,30 @@ class ProductionClusterApp(QMainWindow):
         panel_layout.setContentsMargins(32, 32, 32, 32)
         panel_layout.setSpacing(10)
         panel_layout.addStretch(1)
-        title = QLabel("Add photo roots to get started", panel)
+        title = QLabel("Choose a photo folder to get started", panel)
         title.setObjectName("noActiveRootsTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         detail = QLabel(
-            "Library, Organize, People, and Tools use the same active roots. "
-            "Choose folders first; no photos are scanned or changed until you start a task.",
+            "ClusterLens shows your photos from the folder you choose, including its subfolders.",
             panel,
         )
         detail.setObjectName("noActiveRootsDetail")
         detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
         detail.setWordWrap(True)
-        self.empty_scope_edit_roots_button = QPushButton("Edit roots", panel)
+        self.empty_scope_edit_roots_button = QPushButton("Choose photo folder…", panel)
         self.empty_scope_edit_roots_button.setObjectName("noActiveRootsEditButton")
         self.empty_scope_edit_roots_button.setAccessibleName("Edit active photo roots")
         self.empty_scope_edit_roots_button.setToolTip(
-            "Choose the folders ClusterLens may use. Applying roots does not scan or modify photos."
+            "Choose photo folders for browsing and local metadata indexing."
         )
         self.empty_scope_edit_roots_button.setProperty("kind", "primary")
-        self.empty_scope_edit_roots_button.clicked.connect(self._edit_active_roots)
+        self.empty_scope_edit_roots_button.clicked.connect(self._choose_first_photo_folder)
+        manage_folders = QPushButton("Manage folders…", panel)
+        manage_folders.clicked.connect(self._edit_active_roots)
         panel_layout.addWidget(title)
         panel_layout.addWidget(detail)
         panel_layout.addWidget(self.empty_scope_edit_roots_button, alignment=Qt.AlignmentFlag.AlignCenter)
+        panel_layout.addWidget(manage_folders, alignment=Qt.AlignmentFlag.AlignCenter)
         panel_layout.addStretch(1)
         return panel
 
@@ -1144,11 +1313,12 @@ class ProductionClusterApp(QMainWindow):
             progress(-1, "Opening saved face labels…")
             face_search = _face_search_api()
             mode = "human"
-            detector, embedder = face_search.resolve_ready_face_pipeline_ids(
+            detector, embedder = ("scrfd_500m_kps", "mobilefacenet_arcface") if performance_profile.name == SMALL_MACHINE_PROFILE else face_search.resolve_ready_face_pipeline_ids(
                 model_root,
                 mode,
                 configured_detector or face_search.DEFAULT_HUMAN_FACE_DETECTOR_ID,
                 configured_embedder or face_search.DEFAULT_HUMAN_FACE_EMBEDDER_ID,
+                saved_cache_dir=cache_dir,
             )
             raise_if_cancelled(cancel_check)
             if detector == face_search.BUILTIN_HUMAN_DETECTOR_ID and embedder == face_search.BUILTIN_HUMAN_EMBEDDER_ID:
@@ -1166,6 +1336,7 @@ class ProductionClusterApp(QMainWindow):
                 detector_max_detections=max_detections,
                 performance_profile=performance_profile,
                 db_path=db_path,
+                store_names_locally=True,
                 discovery_service=ImageDiscoveryService(admission_policy=source_admission_policy),
             )
             raise_if_cancelled(cancel_check)
@@ -1198,6 +1369,7 @@ class ProductionClusterApp(QMainWindow):
                 self._build_names_workspace_widget()
             else:
                 self.names_pane.refresh_names()
+            self.people_workflow.invalidate_saved_counts()
             _finish("finished")
             if self._pending_photo_face_tool_requests:
                 report = self._startup_readiness_report
@@ -1276,7 +1448,7 @@ class ProductionClusterApp(QMainWindow):
             (self.faces_pane is not None and not reload_existing)
             or self._is_shutting_down
             or self._unsupported_resolution_active
-            or (self._active_workspace != "faces" and not self._pending_photo_face_tool_requests)
+            or (self._active_workspace != "faces" and not self._pending_photo_face_tool_requests and not reload_existing)
         ):
             return
         if not self._startup_maintenance_complete:
@@ -1322,11 +1494,12 @@ class ProductionClusterApp(QMainWindow):
             progress(-1, "Opening face databases…")
             face_search = _face_search_api()
             mode = "human"
-            detector, embedder = face_search.resolve_ready_face_pipeline_ids(
+            detector, embedder = ("scrfd_500m_kps", "mobilefacenet_arcface") if performance_profile.name == SMALL_MACHINE_PROFILE else face_search.resolve_ready_face_pipeline_ids(
                 model_root,
                 mode,
                 configured_detector or face_search.DEFAULT_HUMAN_FACE_DETECTOR_ID,
                 configured_embedder or face_search.DEFAULT_HUMAN_FACE_EMBEDDER_ID,
+                saved_cache_dir=cache_dir,
             )
             if reset_face_session:
                 for path in cache_dir.glob("face_search*_session*.db*"):
@@ -1358,6 +1531,7 @@ class ProductionClusterApp(QMainWindow):
                     detector_max_detections=max_detections,
                     performance_profile=performance_profile,
                     db_path=_db_path(scope),
+                    store_names_locally=True,
                     discovery_service=ImageDiscoveryService(admission_policy=source_admission_policy),
                 )
                 service_cache[(scope, mode, detector, embedder)] = service
@@ -1510,9 +1684,17 @@ class ProductionClusterApp(QMainWindow):
             initial_people_section=self._pending_people_section,
         )
         pane.set_face_service_provider(self._face_service_for_pipeline)
+        pane.people_scan_requested = self.people_workflow.request_scan
+        maintenance = pane.face_identity_management_body.layout()
+        reconnect_button = QPushButton("Reconnect saved library…")
+        reconnect_button.clicked.connect(self.people_workflow._choose_saved_library)
+        maintenance.insertWidget(0, reconnect_button)
+        storage_button = QPushButton("Storage and backup…")
+        storage_button.clicked.connect(lambda: self.open_settings_dialog("Storage"))
+        maintenance.insertWidget(1, storage_button)
         pane.task_navigation.hide()
-        pane.current_directory_provider = lambda: self.source_pane.active_scope.primary_root
-        pane.current_scope_roots_provider = lambda: self.source_pane.active_scope.roots
+        pane.current_directory_provider = lambda: self._available_photo_scope().primary_root
+        pane.current_scope_roots_provider = lambda: self._available_photo_scope().roots
         pane.clustering_filter_state_provider = self._current_clustering_filter_state
         pane.use_onnx_provider = lambda: bool(self.clustering_pane.onnx_checkbox.isChecked())
         pane.configure_jobs(self.job_manager, self.work_coordinator)
@@ -1531,11 +1713,12 @@ class ProductionClusterApp(QMainWindow):
             report.face_message if report is not None else "Checking CUDA and downloaded face models…",
         )
         pane.set_read_only_mode(self._read_only_mode())
-        if self.source_pane.active_scope.primary_root:
-            pane.face_folder_path.setText(self.source_pane.active_scope.primary_root)
+        if self._available_photo_scope().primary_root:
+            pane.face_folder_path.setText(self._available_photo_scope().primary_root)
         pane.setMinimumWidth(self._layout_widths()["faces"])
         pane.apply_workspace_state(self._people_workspace_state)
         self.faces_pane = pane
+        self.faces_pane.set_people_workspace_active(self._active_workspace == "faces")
         self._connect_faces_signals(pane)
         self._apply_workspace_preferences()
         self._apply_safety_state()
@@ -1570,7 +1753,7 @@ class ProductionClusterApp(QMainWindow):
             self.workspace_stack,
             job_manager=self.job_manager,
             work_coordinator=self.work_coordinator,
-            active_scope_provider=lambda: self.source_pane.active_scope,
+            active_scope_provider=self._available_photo_scope,
         )
         pane.gallery.configure_jobs(self.job_manager, self.work_coordinator, origin="People")
         pane.gallery.metadata_service = self.photo_metadata_service
@@ -1578,6 +1761,8 @@ class ProductionClusterApp(QMainWindow):
         pane.set_read_only_mode(self._read_only_mode())
         pane.setMinimumWidth(self._layout_widths()["faces"])
         self.names_pane = pane
+        pane.manage_person_requested.connect(self._manage_saved_person)
+        pane.write_face_names_requested = self.people_workflow.write_names_to_photos
         pane.face_labels_changed.connect(self._on_names_face_labels_changed)
         pane.open_in_gallery_requested.connect(self._open_named_photos_in_gallery)
         pane.open_similar_faces_in_gallery_requested.connect(self._open_names_similar_faces_in_gallery)
@@ -1605,9 +1790,9 @@ class ProductionClusterApp(QMainWindow):
         than each opening a full review and album query for the same change.
         """
 
-        if self.faces_pane is None:
-            return
-        self.faces_pane._invalidate_face_data(reason="labels changed in Names")
+        self.people_workflow.invalidate_saved_counts()
+        if self.faces_pane is not None:
+            self.faces_pane._invalidate_face_data(reason="labels changed in Names")
 
     def _on_main_gallery_face_labels_changed(self, image_path: str) -> None:
         """Refresh durable-name views after a Photos inspector face edit."""
@@ -1640,7 +1825,9 @@ class ProductionClusterApp(QMainWindow):
         pane.open_in_gallery_requested.connect(self._open_face_results_in_main_gallery)
         pane.append_to_gallery_requested.connect(self._append_face_results_to_main_gallery)
         pane.saved_clustering_filter_requested.connect(self._run_saved_clustering_filter)
-        pane.open_face_model_settings_requested.connect(lambda: self.open_settings_dialog("Face Models"))
+        pane.open_face_model_settings_requested.connect(self._open_face_model_settings_for_pending_detect)
+        pane.face_labels_changed.connect(self.people_workflow.invalidate_saved_counts)
+        pane.manage_person_requested.connect(self._manage_saved_person)
         pane.face_pipeline_controls_requested.connect(self._show_face_pipeline_controls)
         pane.face_pipeline_applied.connect(self._on_face_pipeline_applied)
         pane.install_face_model_requested.connect(self._request_face_model_download)
@@ -1663,14 +1850,15 @@ class ProductionClusterApp(QMainWindow):
         self._workspace_sections["people"] = route
         if self._workspace_group(self._active_workspace) != "people":
             return
-        for index in range(self.workspace_subnav.count()):
-            if str(self.workspace_subnav.tabData(index) or "") != route:
-                continue
-            if self.workspace_subnav.currentIndex() != index:
-                self.workspace_subnav.blockSignals(True)
-                self.workspace_subnav.setCurrentIndex(index)
-                self.workspace_subnav.blockSignals(False)
-            break
+        self._configure_workspace_subnav()
+
+    def _open_face_model_settings_for_pending_detect(self, model_action: str = "") -> None:
+        """Open face setup and discard a blocked Detect intent if setup was cancelled unchanged."""
+
+        accepted_or_changed = (self.open_settings_dialog("Face Models", model_action=model_action)
+                               if model_action else self.open_settings_dialog("Face Models"))
+        if self.faces_pane is not None:
+            self.faces_pane.finish_face_model_settings(allow_resume=accepted_or_changed)
 
     def _show_face_pipeline_controls(self) -> None:
         self.set_active_workspace("faces")
@@ -1754,6 +1942,10 @@ class ProductionClusterApp(QMainWindow):
         self.mode_selector.addItem("Advanced", "advanced")
         self.mode_selector.setAccessibleName("Workspace mode")
         self.mode_selector.currentIndexChanged.connect(self._on_mode_selector_changed)
+        self.mode_selector.hide()
+        self.organize_options_button = QPushButton("Options", self)
+        self.organize_options_button.setAccessibleName("Organize task options")
+        self.organize_options_button.clicked.connect(self._toggle_organize_options)
 
         self.source_toggle = QPushButton("Folders")
         self.source_toggle.setCheckable(True)
@@ -1775,14 +1967,6 @@ class ProductionClusterApp(QMainWindow):
         self.source_view_action.setCheckable(True)
         self.source_view_action.setChecked(True)
         self.source_view_action.toggled.connect(lambda checked: self._set_pane_visible("source", checked))
-        self.controls_view_action = self.view_menu.addAction("Show clustering controls")
-        self.controls_view_action.setCheckable(True)
-        self.controls_view_action.setChecked(True)
-        self.controls_view_action.toggled.connect(lambda checked: self._set_pane_visible("controls", checked))
-        self.details_view_action = self.view_menu.addAction("Show comparison details")
-        self.details_view_action.setCheckable(True)
-        self.details_view_action.setChecked(True)
-        self.details_view_action.toggled.connect(lambda checked: self._set_pane_visible("details", checked))
         self.view_button = QToolButton(self)
         self.view_button.setText("View")
         self.view_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -1842,7 +2026,12 @@ class ProductionClusterApp(QMainWindow):
     def _connect_signals(self) -> None:
         if self.theme_manager is not None:
             self.theme_manager.text_scale_changed.connect(self._queue_text_scale_reflow)
+            self.theme_manager.theme_changed.connect(lambda _theme: self._update_workflow_readiness_notice())
         self.source_pane.scope_changed.connect(self._on_active_scope_changed)
+        self.photo_discovery_batch.connect(self._append_discovered_photos)
+        self.library_pane.search_submitted.connect(self._reflect_library_search)
+        self.library_pane.manage_folders_requested.connect(self._edit_active_roots)
+        self.library_pane.folder_refresh_requested.connect(lambda: self._load_gallery_scope(self.source_pane.active_scope))
         self.source_pane.data_home_requested.connect(lambda: self.open_settings_dialog("Storage"))
         self.source_pane.recent_folder_remove_requested.connect(self._remove_recent_folder)
         self.source_pane.recent_folders_clear_requested.connect(self._clear_recent_folders)
@@ -1855,6 +2044,9 @@ class ProductionClusterApp(QMainWindow):
         # Apply/Discard review signal above.
         self.source_pane.hide_requested.connect(self._hide_source_pane)
         self.clustering_pane.run_requested.connect(self.run_clustering)
+        self.clustering_pane.state_changed.connect(self._on_clustering_options_changed)
+        for checkbox in self.clustering_pane.embedding_checkboxes.values():
+            checkbox.clicked.connect(self._on_clustering_options_changed)
         self.clustering_pane.cancel_requested.connect(self.cancel_clustering)
         self.clustering_pane.hide_requested.connect(lambda: self._set_pane_visible("controls", False))
         self.cluster_pane.cluster_selected.connect(self.update_gallery)
@@ -1871,6 +2063,9 @@ class ProductionClusterApp(QMainWindow):
         self.gallery_pane.paths_renamed.connect(self._on_gallery_paths_renamed)
         self.gallery_pane.metadata_changed.connect(self._on_gallery_metadata_changed)
         self.photo_gallery.organize_requested.connect(self.run_gallery_organize)
+        self.photo_gallery.cancel_grouping_button.clicked.connect(self.cancel_clustering)
+        self.photo_gallery.describe_group_requested.connect(self._show_group_description_editor)
+        self.photo_gallery.group_selection_changed.connect(self._on_pending_organize_selection_changed)
         self.photo_gallery.analyze_requested.connect(self._analyze_photo_set_in_clustering)
         self.photo_gallery.review_faces_requested.connect(self._review_photo_set_in_faces)
         self.photo_gallery.return_to_folder_requested.connect(self._return_to_folder_photo_gallery)
@@ -1884,15 +2079,23 @@ class ProductionClusterApp(QMainWindow):
         self.tags_pane.metadata_changed.connect(self._on_gallery_metadata_changed)
         self.tags_pane.open_in_gallery_requested.connect(self._open_tagged_photos_in_gallery)
         self.library_pane.metadata_changed.connect(self._on_gallery_metadata_changed)
+        self.library_pane.paths_removed.connect(self._on_gallery_paths_removed)
         self.library_pane.paths_renamed.connect(self._on_gallery_paths_renamed)
         self.library_pane.open_in_gallery_requested.connect(self._open_library_photos_in_gallery)
         self.library_pane.settings_requested.connect(self.open_settings_dialog)
+        self.library_pane.duplicate_results_requested.connect(self._open_duplicate_results)
+        self.library_pane.recovery_requested.connect(lambda operation_id: self.open_settings_dialog("Safety & Recovery", operation_id=operation_id))
+        for gallery in (self.gallery_pane, self.photo_gallery, self.library_pane.gallery, self.library_pane.timeline_gallery, self.tags_pane.gallery):
+            gallery.recoverable_operation_completed.connect(self._offer_operation_recovery)
         self.library_pane.roots_changed.connect(self.source_pane.set_library_root_states)
         self.library_pane.root_job_state_changed.connect(self.source_pane.set_library_root_job_state)
-        self.source_pane.register_library_root_requested.connect(self.library_pane.register_root_path)
+        self.library_pane.root_indexed_count_changed.connect(self.source_pane.set_root_indexed_count)
+        self.source_pane.register_library_root_requested.connect(self.library_pane.resume_folder_index)
         self.source_pane.refresh_library_root_requested.connect(self.library_pane.refresh_root_path)
-        self.source_pane.pause_library_root_requested.connect(self.library_pane.cancel_root_scan)
+        self.source_pane.pause_library_root_requested.connect(self.library_pane.pause_folder_index)
         self.source_pane.remove_library_root_requested.connect(self.library_pane.remove_root_path)
+        self.source_pane.add_root_requested.connect(self._add_photo_folder)
+        self.source_pane.locate_root_requested.connect(self._locate_missing_photo_folder)
         self.source_pane.set_library_root_enabled_requested.connect(self.library_pane.set_root_path_enabled)
         self.library_pane.refresh_roots()
         self.footer_bar.clear_storage_requested.connect(self._request_runtime_storage_clear)
@@ -1902,6 +2105,8 @@ class ProductionClusterApp(QMainWindow):
         self.session_controller.failed.connect(self._on_clustering_failed)
         self.session_controller.cancelled.connect(self._on_clustering_cancelled)
         self.session_controller.running_changed.connect(self._set_running_state)
+        for signal in (self.job_manager.job_added, self.job_manager.job_updated, self.job_manager.job_finished):
+            signal.connect(self._update_task_download_progress)
         self.model_download_controller.started.connect(self._on_model_download_started)
         self.model_download_controller.progress.connect(self._on_model_download_progress)
         self.model_download_controller.completed.connect(self._on_model_download_completed)
@@ -1934,10 +2139,17 @@ class ProductionClusterApp(QMainWindow):
         self._set_pane_visible("source", True)
         self.source_pane.file_tree.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
+    def _reflect_library_search(self) -> None:
+        if self._active_workspace == "library":
+            self._workspace_sections["library"] = "search"
+            self.settings_store.setValue("workspace/library_section", "search")
+            self._configure_workspace_subnav()
+
     def _focus_workspace_search(self) -> None:
-        self._workspace_sections["library"] = "search"
-        self.set_active_workspace("library")
-        self.library_pane.set_surface_group("library", "search")
+        if self._active_workspace != "library":
+            self.set_active_workspace("library")
+        self._reflect_library_search()
+        self.library_pane.select_surface_section("search")
         self.library_pane.search_field.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
     def _open_jobs_dialog(self) -> None:
@@ -1989,6 +2201,8 @@ class ProductionClusterApp(QMainWindow):
         self._restore_focus_after_dialog(focus_return, self.runtime_badge)
 
     def _preferred_execution_mode(self) -> str:
+        if self._small_machine_enabled():
+            return "cpu"
         return str(self.settings_registry.get(self.settings_store, "runtime/preferred_mode", self.settings.preferred_execution_mode))
 
     def _source_admission_policy(self) -> SourceAdmissionPolicy:
@@ -2023,8 +2237,53 @@ class ProductionClusterApp(QMainWindow):
         self.footer_bar.set_status(f"GPU is busy for {label}. Choose Queue, CPU fallback, or Cancel in Jobs.")
         menu.popup(self.mapToGlobal(self.rect().center()))
 
-    def _preferred_performance_profile(self) -> str:
+    def _small_machine_enabled(self) -> bool:
+        return self._preferred_performance_profile() == SMALL_MACHINE_PROFILE
+
+    def _selected_performance_preset(self) -> str:
+        if self._small_machine_override:
+            return SMALL_MACHINE_PROFILE
         return str(self.settings_registry.get(self.settings_store, "performance/profile", self.settings.default_performance_profile))
+
+    def _read_custom_budgets(self) -> ResourceBudgets:
+        if self._selected_performance_preset() != CUSTOM_PROFILE:
+            return ResourceBudgets()
+        return ResourceBudgets(*(int(self.settings_registry.get(self.settings_store, f"performance/{key}")) for key in CUSTOM_BUDGET_KEYS))
+
+    def _apply_custom_cpu_limit(self) -> None:
+        """Limit desktop threads and future workers to CPUs allowed by Linux."""
+        requested = self._resource_budgets.cpu_slots
+        if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+            return
+        if not requested and self._original_cpu_affinity is None:
+            return
+        try:
+            if self._original_cpu_affinity is None:
+                self._original_cpu_affinity = os.sched_getaffinity(0)
+            original = self._original_cpu_affinity
+            cpus = set(sorted(original)[:requested]) if requested else original
+            os.sched_setaffinity(0, cpus)
+            for task in Path("/proc/self/task").iterdir():
+                try:
+                    os.sched_setaffinity(int(task.name), cpus)
+                except ProcessLookupError:
+                    continue
+            self._limited_cpu_count = len(os.sched_getaffinity(0)) if requested else None
+            if not requested:
+                self._original_cpu_affinity = None
+        except OSError:
+            self._limited_cpu_count = None
+
+    def _scheduled_cpu_capacity(self) -> int:
+        budgets = self._resource_budgets
+        if budgets.jobs:
+            available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+            return min(budgets.cpu_slots, budgets.jobs, available)
+        return 1 if self._small_machine_enabled() else 4
+
+    def _preferred_performance_profile(self) -> str:
+        preset = self._selected_performance_preset()
+        return SMALL_MACHINE_PROFILE if preset == CUSTOM_PROFILE else preset
 
     def _effective_performance_profile(self):
         base = select_performance_profile(self._preferred_performance_profile(), self.system_resources)
@@ -2095,6 +2354,8 @@ class ProductionClusterApp(QMainWindow):
         return self._preferred_face_pipeline_ids(mode)[1]
 
     def _preferred_face_pipeline_request_ids(self, mode: str) -> tuple[str, str]:
+        if self._small_machine_enabled() and mode == "human":
+            return ("scrfd_500m_kps", "mobilefacenet_arcface")
         face_search = _face_search_api()
         mode_id = face_search.normalize_face_mode(mode)
         configured_detector = str(
@@ -2115,11 +2376,14 @@ class ProductionClusterApp(QMainWindow):
         face_search = _face_search_api()
         mode_id = face_search.normalize_face_mode(mode)
         configured_detector, configured_embedder = self._preferred_face_pipeline_request_ids(mode_id)
+        if self._small_machine_enabled() and mode_id == "human":
+            return configured_detector, configured_embedder
         return face_search.resolve_ready_face_pipeline_ids(
             self._face_model_root(),
             mode_id,
             configured_detector,
             configured_embedder,
+            saved_cache_dir=Path(self.settings.cache_dir),
         )
 
     def _preferred_face_detector_score_threshold(self, mode: str) -> float:
@@ -2206,6 +2470,8 @@ class ProductionClusterApp(QMainWindow):
         self._reload_face_services_from_settings()
 
     def _keep_worker_warm(self) -> bool:
+        if self._small_machine_enabled():
+            return False
         return bool(self.settings_registry.get(self.settings_store, "performance/keep_worker_warm", False))
 
     def _offline_model_downloads(self) -> bool:
@@ -2237,7 +2503,9 @@ class ProductionClusterApp(QMainWindow):
         )
 
     def _library_auto_context_enabled(self) -> bool:
-        return bool(self.settings_registry.get(self.settings_store, "library/auto_cluster_context", False))
+        return not self._small_machine_enabled() and bool(
+            self.settings_registry.get(self.settings_store, "library/auto_cluster_context", False)
+        )
 
     def _save_library_context_settings(self, settings: VisionLanguageSettings, auto_enabled: bool) -> None:
         self.settings_registry.set(self.settings_store, "library/vision_provider", settings.provider)
@@ -2316,25 +2584,19 @@ class ProductionClusterApp(QMainWindow):
         group = self._workspace_group(self._active_workspace)
         sections = {
             "library": (
-                ("Timeline", "timeline"),
                 ("All Photos", "all_photos"),
+                ("Timeline", "timeline"),
                 ("Search", "search"),
-                ("Albums", "albums"),
             ),
             "organize": (
                 ("Photos", "photos"),
                 ("Tags", "tags"),
-                ("Context", "context"),
+                ("Descriptions", "context"),
             ),
             "people": (
                 ("People", "people"),
-                ("All Faces", "all_faces"),
-                ("Unnamed", "unnamed"),
-                ("Detect", "detect"),
-                ("Review", "review"),
-                ("Review && Name", "review_name"),
+                ("Review", "review_name"),
                 ("Find", "find"),
-                ("Manage", "identities"),
             ),
             "tools": (
                 ("Duplicates", "duplicates"),
@@ -2343,16 +2605,8 @@ class ProductionClusterApp(QMainWindow):
             ),
         }
         active = self._workspace_sections.get(group, sections[group][0][1])
-        people_section_help = {
-            "people": "Browse durable saved people and their photos.",
-            "all_faces": "Browse all durable named and unnamed face regions.",
-            "unnamed": "Browse only durable face regions that do not have a saved name.",
-            "detect": "Detect and review face regions for the active roots; opening this section never starts a scan.",
-            "review": "Review pending automatic name proposals separately from durable saved names.",
-            "review_name": "Review saved face regions and explicitly apply durable names.",
-            "find": "Find photos from a query face or a durable saved person name.",
-            "identities": "Browse and maintain durable identities, imports, exports, and guarded maintenance.",
-        }
+        primary = self._people_main_tab(active) if group == "people" else active
+        self.people_options.setVisible(group == "people" and not self.source_pane.active_scope.is_empty)
         self.workspace_subnav.blockSignals(True)
         try:
             while self.workspace_subnav.count():
@@ -2361,13 +2615,70 @@ class ProductionClusterApp(QMainWindow):
             for index, (label, key) in enumerate(sections[group]):
                 self.workspace_subnav.addTab(label)
                 self.workspace_subnav.setTabData(index, key)
-                if group == "people":
-                    self.workspace_subnav.setTabToolTip(index, people_section_help[key])
-                if key == active:
+                if key == primary:
                     selected_index = index
             self.workspace_subnav.setCurrentIndex(selected_index)
         finally:
             self.workspace_subnav.blockSignals(False)
+
+    @staticmethod
+    def _people_main_tab(route: str) -> str:
+        """Map saved and contextual routes to their visible People tab."""
+        if route in {"review", "review_name", "detect"}:
+            return "review_name"
+        return "find" if route == "find" else "people"
+
+    def _open_current_main_tab(self, index: int) -> None:
+        """Activate the main People route when a contextual tool is open."""
+        if index != self.workspace_subnav.currentIndex():
+            return
+        route = self.workspace_subnav.tabData(index)
+        group = self._workspace_group(self._active_workspace)
+        if group == "people" and route:
+            current = self._workspace_sections["people"]
+            open_review = route == "review_name" and self.faces_pane is not None and not self.faces_pane._guided_face_review_active
+            if current != route or open_review:
+                self._activate_people_task(route)
+
+    def _manage_saved_person(self, person: str) -> None:
+        self._managed_person_request = person
+        self._activate_people_task("identities")
+
+    def _populate_people_options(self) -> None:
+        """Keep secondary actions accessible from the current People view."""
+        menu = self.people_options_menu
+        menu.clear()
+        current = self._people_main_tab(self._workspace_sections["people"])
+        routes = {
+            "people": (("All faces", "all_faces"), ("Unnamed faces", "unnamed"), ("Manage people", "identities")),
+            "review_name": (("Review unnamed faces", "review_name"), ("Review name suggestions", "review"),
+                            ("Inspect detections", "detect")),
+        }
+        for label, route in routes.get(current, ()):
+            menu.addAction(label).triggered.connect(lambda _checked=False, key=route: self._activate_people_task(key))
+        if menu.actions():
+            menu.addSeparator()
+        workflow = self.people_workflow
+        menu.addAction("Scan for faces…", workflow.request_scan).setEnabled(
+            workflow._scan_job is None and not self._read_only_mode())
+        if workflow._eligible_scope().roots and workflow._scan_job is None:
+            menu.addAction("Pause automatic scans", workflow._pause_automatic)
+        menu.addAction("Face model settings…", lambda: self.open_settings_dialog("Face Models"))
+        if self.faces_pane is not None:
+            menu.addAction("Detection and recognition options…", self._show_face_pipeline_controls)
+        menu.addAction("Reconnect saved library…", workflow._choose_saved_library).setEnabled(
+            workflow._reconnect_job is None and not self._read_only_mode())
+
+    def _activate_people_task(self, section: str) -> None:
+        self._guided_review_requested = section == "review_name"
+        self._workspace_sections["people"] = section
+        self._pending_people_section = section
+        if section == "people":
+            self.set_active_workspace("names")
+        elif section == "review":
+            self.set_active_workspace("people_cleanup")
+        else:
+            self.set_active_workspace("faces")
 
     def _on_workspace_subnav_changed(self, index: int) -> None:
         if self._updating_workspace_subnav or index < 0:
@@ -2377,11 +2688,12 @@ class ProductionClusterApp(QMainWindow):
         if not section:
             return
         self._workspace_sections[group] = section
+        if group == "library":
+            self.settings_store.setValue("workspace/library_section", section)
         self._updating_workspace_subnav = True
         try:
             if group == "library":
                 self.set_active_workspace("library")
-                self.library_pane.set_surface_group("library", section)
             elif group == "organize":
                 if section == "tags":
                     self.set_active_workspace("tags")
@@ -2390,13 +2702,7 @@ class ProductionClusterApp(QMainWindow):
                 else:
                     self.set_active_workspace("clustering")
             elif group == "people":
-                self._pending_people_section = section
-                if section == "people":
-                    self.set_active_workspace("names")
-                elif section == "review":
-                    self.set_active_workspace("people_cleanup")
-                else:
-                    self.set_active_workspace("faces")
+                self._activate_people_task(section)
             else:
                 self.set_active_workspace("tools")
                 self.library_pane.set_surface_group("tools", section)
@@ -2411,7 +2717,14 @@ class ProductionClusterApp(QMainWindow):
         # old show helpers followed by ensure_current_faces_tab_loaded() made
         # one People navigation publish the same album twice (once from the
         # QTabWidget signal and once directly here).
-        pane.activate_people_section(self._pending_people_section)
+        requested = self._pending_people_section
+        pane.activate_people_section(requested)
+        if self._guided_review_requested and requested == "review_name":
+            self._guided_review_requested = False
+            pane.start_guided_face_review()
+        if self._managed_person_request and self._pending_people_section == "identities":
+            person, self._managed_person_request = self._managed_person_request, ""
+            pane.focus_managed_person(person)
 
     @staticmethod
     def _normalize_ui_mode(mode: str) -> str:
@@ -2477,6 +2790,20 @@ class ProductionClusterApp(QMainWindow):
             self.set_clustering_mode("advanced")
             self.set_faces_mode("advanced")
         self.performance_profile = self._effective_performance_profile()
+        profile_label = {
+            CUSTOM_PROFILE: "Custom",
+            SMALL_MACHINE_PROFILE: "Small machine",
+            "low_memory": "Low memory",
+            "max_speed": "Maximum speed",
+        }.get(self._selected_performance_preset(), "")
+        self.performance_badge.setText(profile_label)
+        self.performance_badge.setAccessibleName(f"Performance mode: {profile_label}. Open Performance settings.")
+        self._update_performance_badge_tooltip()
+        self.performance_badge.setVisible(bool(profile_label))
+        self._sync_scope_strip_visibility()
+        small_machine = self.performance_profile.name == SMALL_MACHINE_PROFILE
+        if small_machine:
+            thumbnail_size = min(256, thumbnail_size)
         seen_face_services: set[int] = set()
         for service in tuple(getattr(self, "_face_service_cache", {}).values()):
             if id(service) in seen_face_services:
@@ -2495,6 +2822,7 @@ class ProductionClusterApp(QMainWindow):
         self.photo_gallery.set_view_preferences(
             thumbnail_size=thumbnail_size,
             cache_size=self.performance_profile.qimage_cache_size,
+            worker_count=1 if small_machine else 2,
         )
         if self.faces_pane is not None:
             self.faces_pane.results_gallery.apply_view_preferences(
@@ -2525,6 +2853,7 @@ class ProductionClusterApp(QMainWindow):
                 qimage_cache_size=self.performance_profile.qimage_cache_size,
             )
         if self.library_pane is not None:
+            self.library_pane.set_small_machine_paging(small_machine)
             self.library_pane.apply_view_preferences(
                 thumbnail_size=thumbnail_size,
                 worker_count=self.performance_profile.thumbnail_workers,
@@ -2532,8 +2861,35 @@ class ProductionClusterApp(QMainWindow):
                 pixmap_cache_size=self.performance_profile.pixmap_cache_size,
                 qimage_cache_size=self.performance_profile.qimage_cache_size,
             )
+        for gallery in (*self.findChildren(GalleryPane), *self.findChildren(SectionedGallery)):
+            gallery.set_thumbnail_memory_limits(
+                cache_bytes=(
+                    min(SMALL_MACHINE_THUMBNAIL_BYTES, self._resource_budgets.ram_mib * 1024**2 // 128)
+                    if self._resource_budgets.ram_mib else SMALL_MACHINE_THUMBNAIL_BYTES if small_machine else None
+                ),
+                source_pixels=SMALL_MACHINE_MAX_DECODE_PIXELS if small_machine else None,
+            )
         self.runtime_badge.setVisible(bool(self.settings_registry.get(self.settings_store, "runtime/show_badge", self.settings.show_runtime_badge)))
         self._reflow_main_splitter(force=False)
+
+    def _update_performance_badge_tooltip(self) -> None:
+        label = self.performance_badge.text()
+        detail = f"{label} performance mode is active. Open Performance settings."
+        limits = self._resource_budgets
+        if limits.ram_mib:
+            usage = resource_usage_bytes(os.getpid())
+            measured = f"{usage // 1024**2:,} / " if usage is not None else ""
+            cpu = counted(self._limited_cpu_count, "CPU core") if self._limited_cpu_count else counted(limits.cpu_slots, "CPU work slot")
+            detail += f"\nManaged RAM: {measured}{limits.ram_mib:,} MiB · {cpu} · {counted(limits.jobs, 'job')}"
+            ceiling = linux_memory_ceiling_bytes()
+            if ceiling is not None:
+                detail += f"\nLinux cgroup ceiling: {ceiling // 1024**2:,} MiB"
+        self.performance_badge.setToolTip(detail)
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "performance_badge", None) and event.type() == QEvent.Type.ToolTip:
+            self._update_performance_badge_tooltip()
+        return super().eventFilter(watched, event)
 
     def _sync_mode_buttons(self) -> None:
         active_mode = self._clustering_mode if self._active_workspace == "clustering" else self._faces_mode
@@ -2570,10 +2926,80 @@ class ProductionClusterApp(QMainWindow):
         self._scope_editor_pinned = True
         self._empty_scope_drawer_dismissed = False
         self.source_pane.begin_edit()
-        self.source_pane.tabs.setCurrentIndex(0)
+        self.source_pane.tabs.setCurrentIndex(1)
         self._reflow_main_splitter(force=True)
-        self.source_pane.file_tree.setFocus(Qt.FocusReason.ShortcutFocusReason)
-        self.footer_bar.set_status("Choose roots, then Apply. No scan starts until a workspace needs the new scope.")
+        self.source_pane.active_roots_list.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.footer_bar.set_status("Choose photo folders, then Apply to browse and start indexing.")
+
+    def _photo_folder_picker_start(self) -> str:
+        candidates = (
+            self.source_pane.selected_directory, *self.source_pane.active_roots,
+            *self.recent_folder_history.paths(), Path.home() / "Pictures", Path.home(),
+        )
+        for folder in candidates:
+            if folder and str(folder) not in self._unavailable_photo_roots and Path(folder).is_dir():
+                return str(folder)
+        return str(Path.home())
+
+    def _add_photo_folder(self) -> None:
+        """Stage an additional folder in the shared folder manager."""
+        if self.source_pane.active_scope.is_empty and not self.source_pane.has_dirty_draft:
+            self._choose_first_photo_folder()
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Add photo folder", self._photo_folder_picker_start())
+        if folder:
+            self._edit_active_roots()
+            self.source_pane.add_active_root(folder)
+            self.source_pane.set_selected_directory(folder, activate_scope=False)
+            self.source_pane.select_root(folder)
+
+    def _choose_first_photo_folder(self) -> None:
+        """Open a chosen folder directly in Library without a second Apply step."""
+        folder = QFileDialog.getExistingDirectory(self, "Choose photo folder", self._photo_folder_picker_start())
+        if not folder:
+            return
+        self._workspace_sections["library"] = "all_photos"
+        self.settings_store.setValue("workspace/library_section", "all_photos")
+        self.set_active_workspace("library")
+        self.source_pane.set_active_roots([folder])
+        self.source_pane.set_selected_directory(folder, activate_scope=False)
+        if self.source_pane.is_editing:
+            self._hide_source_pane()
+
+    def _show_unavailable_photo_roots(self, roots: tuple[str, ...]) -> None:
+        self._unavailable_photo_roots = roots
+        self.source_pane.set_unavailable_roots(roots)
+        self.locate_photo_folder_button.setVisible(bool(roots))
+        self._update_scope_summary(self.source_pane.active_scope)
+        self._sync_organize_folder_picker()
+        if roots:
+            summary = (
+                f"Folder unavailable · {Path(roots[0]).name or roots[0]}"
+                if len(roots) == 1 else f"{len(roots)} folders unavailable"
+            )
+            self._set_scope_header_text(summary, "Unavailable folders\n" + "\n".join(roots))
+
+    def _locate_missing_photo_folder(self, missing: str | None = None) -> None:
+        """Stage a replacement for one unavailable folder, preserving the other selections."""
+        if not self._unavailable_photo_roots:
+            return
+        self._edit_active_roots()
+        if missing is None and len(self._unavailable_photo_roots) > 1:
+            self.source_pane.select_root(self._unavailable_photo_roots[0])
+            return
+        missing = missing or self._unavailable_photo_roots[0]
+        if missing not in self._unavailable_photo_roots:
+            return
+        replacement = QFileDialog.getExistingDirectory(
+            self, f"Locate {Path(missing).name or missing}", self._photo_folder_picker_start()
+        )
+        if not replacement:
+            return
+        if replacement == missing:
+            self._check_photo_folder_availability()
+        else:
+            self.source_pane.stage_replacement(missing, replacement)
+            self.source_pane.select_root(replacement)
 
     def _hide_source_pane(self) -> None:
         if self.source_pane.has_dirty_draft:
@@ -2628,9 +3054,10 @@ class ProductionClusterApp(QMainWindow):
         is_people_cleanup = self._active_workspace == "people_cleanup"
         is_tools = self._active_workspace == "tools"
         scope_is_empty = self.source_pane.active_scope.is_empty
+        recovery_open = is_tools and self._workspace_sections["tools"] == "recovery"
         faces_pane = self._ensure_faces_workspace() if is_faces and not scope_is_empty else None
-        names_pane = self._ensure_names_workspace() if is_names and not scope_is_empty else None
-        if scope_is_empty:
+        names_pane = self._ensure_names_workspace() if is_names else None
+        if scope_is_empty and not recovery_open and not is_names:
             self.workspace_stack.setCurrentWidget(self.empty_scope_panel)
         elif is_names:
             self.workspace_stack.setCurrentWidget(names_pane)
@@ -2656,10 +3083,7 @@ class ProductionClusterApp(QMainWindow):
             self.library_pane.set_surface_group("tools", self._workspace_sections["tools"])
         else:
             self.workspace_stack.setCurrentWidget(self.clustering_workspace if is_clustering else faces_pane)
-        if is_clustering:
-            self.clustering_gallery_stack.setCurrentWidget(
-                self.photo_gallery if self._clustering_mode == "basic" else self.gallery_pane
-            )
+        self._sync_advanced_organize_controls()
         if is_faces and self.faces_pane is not None and not scope_is_empty:
             self._apply_people_section()
         if self.faces_pane is not None and not scope_is_empty:
@@ -2672,18 +3096,31 @@ class ProductionClusterApp(QMainWindow):
         self.controls_toggle.setVisible(False)
         self.details_toggle.setVisible(False)
         self.feature_label.setText(PRODUCTION_DISPLAY_NAME)
-        self.controls_view_action.setVisible(is_clustering and self._clustering_mode == "advanced")
-        self.details_view_action.setVisible(is_clustering and self._clustering_mode == "advanced")
         self.source_view_action.setVisible(
             not scope_is_empty and ((is_faces) or (is_clustering and self._clustering_mode == "advanced"))
         )
-        self.mode_selector.setVisible(not scope_is_empty and is_clustering)
-        self.view_button.setVisible(not scope_is_empty and (is_faces or (is_clustering and self._clustering_mode == "advanced")))
+        self.mode_selector.hide()
+        self.organize_options_button.setVisible(not scope_is_empty and is_clustering)
+        self.view_button.setVisible(not scope_is_empty and is_faces)
+        self.add_folder_button.setVisible(not scope_is_empty)
         self.edit_roots_button.setVisible(not scope_is_empty)
         self._configure_workspace_subnav()
-        self.workspace_subnav.setVisible(not scope_is_empty)
-        if scope_is_empty and hasattr(self, "footer_bar"):
-            self.footer_bar.set_status("Choose photo roots to begin.")
+        self.workspace_subnav.setVisible(not scope_is_empty or is_tools)
+        self.scope_summary_label.setVisible(not scope_is_empty)
+        self._sync_scope_strip_visibility()
+        self._update_workflow_readiness_notice()
+        self.people_workflow.refresh_view()
+        self._update_task_download_progress()
+        if hasattr(self, "job_presentation"):
+            origins = {
+                "library": ("Library", "Photo folders"),
+                "organize": ("Organize",),
+                "people": ("People",),
+                "tools": ("Tools",),
+            }
+            self.job_presentation.set_origins(*origins[self._workspace_group(self._active_workspace)])
+        if scope_is_empty and not recovery_open and hasattr(self, "footer_bar"):
+            self.footer_bar.set_status("Choose a photo folder to begin.")
         self._sync_mode_buttons()
         self._sync_workspace_buttons()
         self._sync_pane_toggle_buttons()
@@ -2708,10 +3145,21 @@ class ProductionClusterApp(QMainWindow):
                 else "unnamed"
             )
         if self._active_workspace == "faces" and target != "faces":
+            self._pending_face_review_paths = ()
+            self._guided_review_requested = False
+            self._managed_person_request = ""
             self._cancel_faces_workspace_load()
         self._active_workspace = target
+        if self.faces_pane is not None:
+            self.faces_pane.set_people_workspace_active(target == "faces")
         self.settings_store.setValue("workspace/default_view", self._active_workspace)
+        if target == "tools":
+            self.settings_store.setValue("workspace/tools_section", self._workspace_sections["tools"])
         self._refresh_workspace_ui()
+        if self._small_machine_enabled() and self._workspace_group(target) == "people" and not self._small_face_probe_requested:
+            self._small_face_probe_requested = True
+            if self._startup_maintenance_complete:
+                self._begin_startup_readiness_check()
 
     def set_active_workspace_mode(self, mode: str) -> None:
         if self._active_workspace in {"names", "tags", "library"}:
@@ -2732,6 +3180,8 @@ class ProductionClusterApp(QMainWindow):
             self._sync_mode_buttons()
 
     def _selected_startup_clustering_models(self) -> tuple[str, ...]:
+        if self._small_machine_enabled():
+            return ("fast_preview",)
         return tuple(
             normalize_embedding_models(
                 self.clustering_pane.selected_embedding_models(),
@@ -2740,7 +3190,9 @@ class ProductionClusterApp(QMainWindow):
             )
         )
 
-    def _begin_startup_readiness_check(self) -> None:
+    def _begin_startup_readiness_check(
+        self, *, clustering_models: tuple[str, ...] | None = None
+    ) -> None:
         """Check local runtime/model readiness without downloading or loading inference models."""
 
         if self._is_shutting_down or self._close_pending:
@@ -2751,6 +3203,8 @@ class ProductionClusterApp(QMainWindow):
         if not self._model_storage_recovery_complete:
             self._start_model_storage_recovery()
             return
+        clustering_models = tuple(clustering_models or self._selected_startup_clustering_models())
+        self._readiness_clustering_models = clustering_models
         previous_job = self._startup_readiness_job
         if previous_job is not None:
             self._cancel_app_async_job(previous_job)
@@ -2761,10 +3215,12 @@ class ProductionClusterApp(QMainWindow):
         if self._can_update_widget(getattr(self, "runtime_badge", None)):
             self.runtime_badge.update_runtime(None, None)
         self._apply_startup_workflow_gate()
-        clustering_models = self._selected_startup_clustering_models()
         face_detector, face_embedder = self._preferred_face_pipeline_request_ids("human")
+        small_machine = self._small_machine_enabled()
+        check_face = self._small_face_probe_requested
         preferred_mode = self._preferred_execution_mode()
         face_model_root = self._face_model_root()
+        face_cache_dir = Path(self.settings.cache_dir)
 
         def _run(progress, cancel_check):
             progress(-1, "Checking CUDA and downloaded models…")
@@ -2777,6 +3233,8 @@ class ProductionClusterApp(QMainWindow):
                 face_model_root=face_model_root,
                 face_detector_id=face_detector,
                 face_embedder_id=face_embedder,
+                face_cache_dir=face_cache_dir,
+                **({"small_machine": True, "check_face": check_face} if small_machine else {}),
             )
             raise_if_cancelled(cancel_check)
             return report
@@ -2816,16 +3274,17 @@ class ProductionClusterApp(QMainWindow):
             self.execution_policy = report.execution_policy
             self.runtime_badge.update_runtime(report.capabilities, report.execution_policy)
             self._apply_startup_workflow_gate()
+            self._resume_pending_organize_if_ready()
+            self.people_workflow.maybe_scan()
+            self.people_workflow.refresh_view()
             if self._pending_photo_face_tool_requests:
                 if report.face_ready:
                     if self._names_init_job is None:
                         self._start_faces_workspace_load()
                 else:
                     self._finish_pending_photo_face_tool_requests(error=report.face_message)
-            # Runtime readiness is persistent shell state. The badge, Jobs
-            # entry, disabled-action tooltip, and Settings own its detailed
-            # remediation; a late automatic probe must not overwrite the
-            # footer's most recent user-visible workspace action.
+            # The notice and Jobs can publish readiness without overwriting
+            # the footer's most recent user-visible workspace action.
             _finish("finished")
             _cleanup()
 
@@ -2882,6 +3341,254 @@ class ProductionClusterApp(QMainWindow):
         )
         self._startup_readiness_job_id = job_id
 
+    def _update_workflow_readiness_notice(self) -> None:
+        """Show the active model-dependent workflow's status and recovery action."""
+
+        if self._is_shutting_down or self._close_pending:
+            return
+        report = self._startup_readiness_report
+        workspace = self._active_workspace
+        message = ""
+        action = ""
+        section = ""
+        state = ""
+        needs_face_runtime = workspace == "faces" and self._pending_people_section in {"detect", "find"}
+        if not self.source_pane.active_scope.is_empty and (workspace == "clustering" or needs_face_runtime):
+            workflow = "Organize" if workspace == "clustering" else "face detection and search"
+            if report is None:
+                if self._startup_readiness_error:
+                    message = f"The runtime and model check for {workflow} stopped. {self._startup_readiness_error}"
+                    action = "Retry check"
+                    state = "error"
+                else:
+                    message = f"Checking the runtime and installed models for {workflow}…"
+            else:
+                ready = report.clustering_ready if workspace == "clustering" else report.face_ready
+                models = getattr(report, "clustering_models", ())
+                if workspace == "clustering" and self._clustering_mode == "basic" and models:
+                    ready = ready or models[0] in getattr(report, "clustering_ready_models", ())
+                if not ready:
+                    state = "error"
+                    reason = report.clustering_message if workspace == "clustering" else report.face_message
+                    blocker = "Organize is unavailable." if workspace == "clustering" else "Face detection and search are unavailable."
+                    message = f"{blocker} {reason}"
+                    if report.execution_policy.cuda_required_unavailable:
+                        section, action = "Performance", "Compute settings"
+                    elif workspace == "clustering":
+                        section, action = "Clustering Models", "Install / choose model"
+                    else:
+                        section, action = "Face Models", "Face models"
+                elif workspace == "clustering" and len(self._gallery_paths) == 1 and self._photo_set_route is None:
+                    message = "Organize needs at least two photos."
+                elif workspace == "clustering" and self._small_machine_enabled():
+                    message = "Small machine · Fast Preview on CPU"
+        pending_organize = getattr(self, "_pending_organize_request", None)
+        pending_model_choice = (
+            workspace == "clustering" and pending_organize is not None and report is not None
+            and not self._grouping_model_is_ready(pending_organize)
+            and not report.execution_policy.cuda_required_unavailable
+        )
+        if workspace == "clustering" and pending_organize is not None:
+            count = len(pending_organize.source_paths or ())
+            prefix = f"Grouping {count:,} photos is waiting."
+            if report is None or section == "Performance":
+                message = f"{prefix} {message}"
+            elif pending_model_choice:
+                names = ", ".join(MODEL_DISPLAY_NAMES.get(name, name) for name in pending_organize.embedding_models)
+                message = f"{prefix} {names} is unavailable."
+                estimate = MODEL_DOWNLOAD_ESTIMATE_MIB.get(pending_organize.embedding_models[0])
+                if estimate and not self._offline_model_downloads() and not self._read_only_mode():
+                    message += f" Download size about {estimate:,} MiB."
+            else:
+                message = f"Preparing to group {count:,} photos…"
+        if workspace == "clustering" and self._pending_model_download_run is not None:
+            message = action = section = state = ""
+        self.workflow_notice_label.setText(message)
+        notice_style = f"color: {COLORS['danger_text']}; font-weight: 700;" if state == "error" else ""
+        if self.workflow_notice_label.styleSheet() != notice_style:
+            self.workflow_notice_label.setStyleSheet(notice_style)
+        self.workflow_notice_button.setText(action)
+        self.workflow_notice_button.setProperty("settingsSection", section)
+        self.workflow_notice_button.setVisible(bool(action))
+        self.workflow_notice.setVisible(bool(message))
+        if pending_organize is not None:
+            cancel_button = getattr(self, "cancel_pending_organize_button", None)
+            if cancel_button is None:
+                cancel_button = QPushButton("Cancel grouping request", self.workflow_notice)
+                cancel_button.setAccessibleName("Cancel pending Organize request")
+                cancel_button.clicked.connect(self._cancel_pending_organize_request)
+                self.cancel_pending_organize_button = cancel_button
+                self.workflow_notice_actions_layout.addWidget(cancel_button)
+            cancel_button.setVisible(workspace == "clustering")
+        elif getattr(self, "cancel_pending_organize_button", None) is not None:
+            self.cancel_pending_organize_button.hide()
+        organize_models = tuple(
+            str(model).strip().lower()
+            for model in (
+                pending_organize.embedding_models
+                if pending_organize is not None
+                else (getattr(report, "clustering_models", ()) if report is not None else ())
+            )
+            if str(model).strip()
+        )
+        show_siglip_choices = bool(
+            workspace == "clustering"
+            and message
+            and not (report is not None and report.execution_policy.cuda_required_unavailable)
+            and "siglip" in organize_models
+            and report is not None
+            and not report.clustering_ready
+        )
+        if show_siglip_choices:
+            self.workflow_notice_button.hide()
+            import_button = getattr(self, "use_existing_siglip_button", None)
+            if import_button is None:
+                import_button = QPushButton("Use existing SigLIP", self.workflow_notice)
+                import_button.setToolTip("Import a pinned SigLIP snapshot from a local Hugging Face cache without network access.")
+                import_button.clicked.connect(
+                    lambda: self.open_settings_dialog("Clustering Models", model_action="import_siglip")
+                )
+                self.use_existing_siglip_button = import_button
+                self.workflow_notice_actions_layout.addWidget(import_button)
+            download_button = getattr(self, "download_siglip_button", None)
+            if download_button is None:
+                download_button = QPushButton("Download SigLIP", self.workflow_notice)
+                download_button.setToolTip("Download and verify pinned SigLIP files. ClusterLens asks before network access.")
+                download_button.clicked.connect(
+                    lambda: self.open_settings_dialog("Clustering Models", model_action="download_siglip")
+                )
+                self.download_siglip_button = download_button
+                self.workflow_notice_actions_layout.addWidget(download_button)
+            import_button.setVisible(True)
+            download_button.setVisible(True)
+        else:
+            self.workflow_notice_button.setVisible(bool(action))
+            if getattr(self, "use_existing_siglip_button", None) is not None:
+                self.use_existing_siglip_button.hide()
+            if getattr(self, "download_siglip_button", None) is not None:
+                self.download_siglip_button.hide()
+        download_and_group = getattr(self, "download_and_group_button", None)
+        use_installed = getattr(self, "use_installed_grouping_model_button", None)
+        if pending_model_choice and download_and_group is None:
+            download_and_group = QPushButton("Download and group", self.workflow_notice)
+            download_and_group.clicked.connect(lambda: self._continue_pending_grouping(download_approved=True))
+            self.workflow_notice_actions_layout.addWidget(download_and_group)
+            self.download_and_group_button = download_and_group
+            use_installed = QPushButton("Use installed model", self.workflow_notice)
+            use_installed.clicked.connect(lambda: self._continue_pending_grouping(use_fallback=True))
+            self.workflow_notice_actions_layout.addWidget(use_installed)
+            self.use_installed_grouping_model_button = use_installed
+        if download_and_group is not None:
+            can_download = bool(
+                pending_model_choice and not self._small_machine_enabled()
+                and not self._offline_model_downloads() and not self._read_only_mode()
+            )
+            fallback = self._installed_grouping_fallback() if pending_model_choice else None
+            download_and_group.setVisible(can_download)
+            if can_download:
+                names = ", ".join(MODEL_DISPLAY_NAMES.get(name, name) for name in pending_organize.embedding_models)
+                download_and_group.setToolTip(f"Download {names} into the shared model cache and group the same photos.")
+            use_installed.setVisible(bool(fallback))
+            if fallback:
+                use_installed.setToolTip(f"Group the selected photos with {MODEL_DISPLAY_NAMES.get(fallback, fallback)} for this run.")
+            if can_download and getattr(self, "download_siglip_button", None) is not None:
+                self.download_siglip_button.hide()
+        show_face_choices = needs_face_runtime and section == "Face Models"
+        self.face_files_button.setVisible(show_face_choices)
+        self.face_download_button.setVisible(show_face_choices and not self._read_only_mode())
+        if show_face_choices:
+            self.workflow_notice_button.hide()
+
+    def _cancel_pending_organize_request(self) -> None:
+        if getattr(self, "_pending_organize_request", None) is None:
+            return
+        self._pending_organize_request = None
+        self._pending_organize_scope_signature = ""
+        self.footer_bar.set_status("Grouping request cancelled.")
+        self._apply_startup_workflow_gate()
+
+    def _on_pending_organize_selection_changed(self) -> None:
+        paths = self.photo_gallery.selected_or_all_paths()
+        self.photo_gallery.organize_button.setEnabled(len(paths) >= 2 and not self._run_request_active())
+        request = getattr(self, "_pending_organize_request", None)
+        if request is None:
+            return
+        current_paths = set(self._unique_photo_paths(paths))
+        captured_paths = set(self._unique_photo_paths(request.source_paths or ()))
+        if current_paths != captured_paths:
+            self._cancel_pending_organize_request()
+
+    def _open_workflow_readiness_action(self) -> None:
+        section = self.workflow_notice_button.property("settingsSection")
+        if section:
+            self.open_settings_dialog(str(section))
+        elif self._startup_readiness_error and str(self.workflow_notice_button.text()).startswith("Retry"):
+            self._begin_startup_readiness_check()
+        else:
+            self._begin_startup_readiness_check()
+
+    def _resume_pending_organize_if_ready(self) -> None:
+        """Continue the captured Organize request after local model readiness succeeds."""
+        request = getattr(self, "_pending_organize_request", None)
+        report = self._startup_readiness_report
+        if request is None or report is None or not self._grouping_model_is_ready(request) or self._run_request_active():
+            return
+        if getattr(self, "_pending_organize_scope_signature", "") != self._available_photo_scope().signature:
+            self._cancel_pending_organize_request()
+            return
+        current_paths = self._unique_photo_paths(self.photo_gallery.selected_or_all_paths())
+        captured_paths = self._unique_photo_paths(request.source_paths or ())
+        if set(current_paths) != set(captured_paths):
+            self._cancel_pending_organize_request()
+            return
+        if str(request.preferred_execution_mode or "auto").strip().lower() != self._preferred_execution_mode().strip().lower():
+            self._cancel_pending_organize_request()
+            return
+        captured_models = tuple(str(model).strip().lower() for model in request.embedding_models or () if str(model).strip())
+        report_models = set(str(model).strip().lower() for model in report.clustering_models)
+        if not set(captured_models).issubset(report_models):
+            self._begin_startup_readiness_check(clustering_models=captured_models)
+            return
+        self._pending_organize_request = None
+        self._pending_organize_scope_signature = ""
+        self.footer_bar.set_status(
+            f"Model ready. Continuing Organize for the same {len(request.source_paths or ())} selected photo(s)…"
+        )
+        self._start_request_preflight(request)
+
+    def _grouping_model_is_ready(self, request: ProductionClusterRequest) -> bool:
+        report = self._startup_readiness_report
+        if report is None or report.execution_policy.cuda_required_unavailable:
+            return False
+        return bool(report.clustering_ready or set(request.embedding_models).issubset(
+            getattr(report, "clustering_ready_models", ()),
+        ))
+
+    def _installed_grouping_fallback(self) -> str | None:
+        report = self._startup_readiness_report
+        if report is None:
+            return None
+        return next(iter(getattr(report, "clustering_ready_models", ())), None) or getattr(report, "grouping_fallback_model", None)
+
+    def _continue_pending_grouping(self, *, download_approved: bool = False, use_fallback: bool = False) -> None:
+        request = getattr(self, "_pending_organize_request", None)
+        if request is None or self._run_request_active():
+            return
+        if self._pending_organize_scope_signature != self._available_photo_scope().signature:
+            self._cancel_pending_organize_request()
+            return
+        if download_approved and (self._offline_model_downloads() or self._read_only_mode() or self._small_machine_enabled()):
+            return
+        if use_fallback:
+            model = self._installed_grouping_fallback()
+            if not model:
+                return
+            request = replace(request, embedding_models=[model])
+        self._pending_organize_request = None
+        self._pending_organize_scope_signature = ""
+        self._update_workflow_readiness_notice()
+        self._start_request_preflight(request, download_approved=download_approved)
+
     def _apply_startup_workflow_gate(self) -> None:
         """Keep model-dependent workflows disabled until local readiness is known."""
 
@@ -2905,18 +3612,26 @@ class ProductionClusterApp(QMainWindow):
         for button in (
             getattr(self.source_pane, "basic_run_button", None),
             getattr(self.clustering_pane, "cluster_button", None),
+            self.advanced_group_button,
             getattr(self.gallery_pane, "empty_run_button", None),
             getattr(getattr(self, "photo_gallery", None), "organize_button", None),
         ):
             if not self._can_update_widget(button):
                 continue
             can_run = clustering_ready and not run_in_progress
-            if button is getattr(self.gallery_pane, "empty_run_button", None):
-                can_run = can_run and not self.source_pane.active_scope.is_empty
+            if button is self.advanced_group_button:
+                can_run = can_run and not self._organize_folder_scope().is_empty
+            elif button is self.gallery_pane.empty_run_button:
+                can_run = can_run and not self._available_photo_scope().is_empty
             elif button is getattr(getattr(self, "photo_gallery", None), "organize_button", None):
-                can_run = can_run and len(self._gallery_paths) >= 2
+                selected = self.photo_gallery.selected_or_all_paths() or self._gallery_paths
+                can_run = not run_in_progress and len(selected) >= 2
             button.setEnabled(can_run)
-            button.setToolTip(clustering_tip if not clustering_ready else "Organize photos with the selected local model.")
+            button.setToolTip(
+                clustering_tip if not clustering_ready
+                else "Group the chosen folders with the current Advanced settings." if button is self.advanced_group_button
+                else "Group the selected photos, or all photos in this view, with the selected local model."
+            )
         if self._can_update_widget(self.faces_pane):
             self.faces_pane.set_startup_readiness(
                 face_ready,
@@ -2935,6 +3650,17 @@ class ProductionClusterApp(QMainWindow):
                 )
             else:
                 self.faces_placeholder_detail.setText("Face indexing, search, review, and identity tools are ready to load.")
+        self._update_workflow_readiness_notice()
+        self._refresh_health_badge()
+
+    def _on_clustering_options_changed(self) -> None:
+        self._clustering_options_readiness_timer.start(0)
+
+    def _check_changed_clustering_models(self) -> None:
+        """Refresh readiness when a preset or model checkbox changes the model set."""
+        models = self._selected_startup_clustering_models()
+        if models != self._readiness_clustering_models:
+            self._begin_startup_readiness_check(clustering_models=models)
 
     def _clustering_ready_for_action(self) -> bool:
         report = self._startup_readiness_report
@@ -2949,6 +3675,8 @@ class ProductionClusterApp(QMainWindow):
         return False
 
     def _build_request(self, *, source_paths: list[str] | None = None) -> ProductionClusterRequest:
+        scope = self._available_photo_scope()
+        small_machine = self._small_machine_enabled()
         similarity_modes = self.clustering_pane.selected_similarity_modes()
         embedding_models = normalize_embedding_models(
             self.clustering_pane.selected_embedding_models(),
@@ -2959,8 +3687,12 @@ class ProductionClusterApp(QMainWindow):
             self.clustering_pane.selected_clustering_backends(),
             scope="production",
         )
+        if small_machine:
+            similarity_modes = ["semantic"]
+            embedding_models = ["fast_preview"]
+            clustering_backends = ["cosine-kmeans"]
         return ProductionClusterRequest(
-            directory=self.source_pane.active_scope.primary_root,
+            directory=scope.primary_root,
             embedding_models=embedding_models,
             num_clusters=int(self.clustering_pane.cluster_spinbox.value()),
             clustering_backends=clustering_backends,
@@ -2968,10 +3700,10 @@ class ProductionClusterApp(QMainWindow):
             similarity_mode=similarity_modes[0],
             similarity_modes=similarity_modes,
             outlier_policy=self.clustering_pane.outlier_combobox.currentText(),
-            use_onnx=bool(self.clustering_pane.onnx_checkbox.isChecked()),
+            use_onnx=small_machine or self.clustering_pane.onnx_checkbox.isChecked(),
             reuse_result_cache=bool(self.clustering_pane.result_cache_checkbox.isChecked()),
-            use_embedding_cache_lookup=bool(self.clustering_pane.embedding_cache_lookup_checkbox.isChecked()),
-            source_roots=list(self.source_pane.active_scope.roots),
+            use_embedding_cache_lookup=small_machine or self.clustering_pane.embedding_cache_lookup_checkbox.isChecked(),
+            source_roots=list(scope.roots),
             source_paths=source_paths,
             performance_profile=self._preferred_performance_profile(),
             batch_size_cpu=int(self.performance_profile.cpu_batch_size),
@@ -2982,35 +3714,97 @@ class ProductionClusterApp(QMainWindow):
             tag_filter=self.tags_pane.selected_filter_tags() if self.tags_pane is not None else [],
             tag_match=self.tags_pane.selected_match_mode() if self.tags_pane is not None else "Any",
             generate_cluster_meanings=False,
-            generate_cluster_explanations=True,
+            generate_cluster_explanations=not small_machine,
             cluster_meaning_model="auto",
             backend_options_by_backend=self.clustering_pane.backend_options_by_backend(),
         )
 
-    def _confirm_large_folder_if_needed(self, request: ProductionClusterRequest) -> bool:
+    def _confirm_large_folder_if_needed(
+        self,
+        request: ProductionClusterRequest,
+        *,
+        available_memory_bytes: int = 0,
+        logical_cpu_count: int = 0,
+        cache_free_bytes: int = -1,
+    ) -> bool:
         # Discovery is deliberately completed by the cancellable preflight job.
         # Never enumerate the source folder from this UI-thread confirmation.
         estimated = len(request.source_paths or ())
-        if estimated < 50_000:
-            return True
-        severity = "very large" if estimated >= 100_000 else "large"
-        count_text = str(estimated)
-        message = (
-            f"This looks like a {severity} run: about {count_text} image(s).\n\n"
-            "Large runs can use substantial RAM, VRAM, disk cache, and time. "
-            "Use low_memory profile if this machine has limited memory, or run a smaller/tag-filtered folder first.\n\n"
-            f"Performance profile: {self._preferred_performance_profile()}\n"
-            f"Runtime cache: {self.settings.cache_dir}\n\n"
-            "Continue?"
+        self._large_run_cpu_only_requested = False
+        available_bytes = int(available_memory_bytes or self.system_resources.available_memory_bytes or 0)
+        free_cache_bytes = int(cache_free_bytes)
+        constrained = bool(
+            (available_bytes and available_bytes < 768 * 1024**2)
+            or (free_cache_bytes >= 0 and free_cache_bytes < 1024**3)
         )
-        return bool(confirmBox("Large folder guardrail", message, parent=self))
+        if estimated < 50_000 and not constrained:
+            return True
+        cpu_only = request.preferred_execution_mode == "cpu" or getattr(self.execution_policy, "effective_mode", "") == "cpu"
+        device = " on CPU" if cpu_only else ""
+        message = f"Group {counted(estimated, 'photo')}{device}?"
+        resources = []
+        if available_bytes:
+            resources.append(f"Available memory {available_bytes / 1024**3:.1f} GiB")
+        if free_cache_bytes >= 0:
+            resources.append(f"Free cache space {free_cache_bytes / 1024**3:.1f} GiB")
+        if logical_cpu_count:
+            resources.append(f"Logical CPUs {logical_cpu_count}")
+        resources.extend((f"Performance profile {self._preferred_performance_profile()}", str(self.settings.cache_dir)))
+        reason = "Available memory or cache space is low." if constrained else "This is a large selection."
+        explanation = reason + " Grouping can take a long time. Choosing fewer photos reduces the work."
+        choice = self._choose_large_run_mode(message, explanation, "\n".join(resources), cpu_only=cpu_only)
+        self._large_run_cpu_only_requested = choice == "cpu"
+        if choice == "subset":
+            QTimer.singleShot(0, self._choose_grouping_subset)
+        return choice in {"continue", "cpu"}
 
-    def run_clustering(self) -> None:
-        if (
-            self._active_workspace == "clustering"
-            and self._clustering_mode == "basic"
-            and not self.tags_pane.selected_filter_tags()
-        ):
+    def _choose_grouping_subset(self) -> None:
+        """Return to the gallery for an explicit smaller grouping target."""
+        if self._is_shutting_down or self._close_pending:
+            return
+        self.set_clustering_mode("basic")
+        self.set_active_workspace("clustering")
+        self.photo_gallery.table.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.photo_gallery.set_status("Select fewer photos, then use the grouping button.")
+
+    def _choose_large_run_mode(self, message: str, explanation: str, details: str, *, cpu_only: bool) -> str:
+        """Choose a device for this run, reduce the target, or defer grouping."""
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle("Group photos")
+        dialog.setText(message)
+        dialog.setInformativeText(explanation)
+        dialog.setDetailedText(details)
+        continue_button = dialog.addButton("Group on CPU" if cpu_only else "Group photos", QMessageBox.ButtonRole.AcceptRole)
+        cpu_button = None if cpu_only else dialog.addButton("Use CPU for this run", QMessageBox.ButtonRole.ActionRole)
+        subset_button = dialog.addButton("Choose fewer photos", QMessageBox.ButtonRole.ActionRole)
+        cancel_button = dialog.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel_button)
+        dialog.exec()
+        clicked = dialog.clickedButton()
+        if clicked is subset_button:
+            return "subset"
+        if (cpu_button is not None and clicked is cpu_button) or (cpu_only and clicked is continue_button):
+            return "cpu"
+        return "continue" if clicked is continue_button else "cancel"
+
+    def _request_for_confirmed_large_run(self, request: ProductionClusterRequest) -> ProductionClusterRequest:
+        """Apply the user's per-run CPU choice without changing saved runtime settings."""
+
+        if not self._large_run_cpu_only_requested:
+            return request
+        return replace(request, preferred_execution_mode="cpu")
+
+    def run_clustering(self, *, tag_filtered: bool = False) -> None:
+        is_organize = self._active_workspace == "clustering" and not tag_filtered
+        advanced_folder_run = is_organize and self._clustering_mode == "advanced"
+        folder_scope = self._organize_folder_scope() if advanced_folder_run else self._available_photo_scope()
+        if folder_scope.is_empty:
+            if advanced_folder_run and self._advanced_folder_target:
+                self.photo_gallery.set_grouping_stage("Folder unavailable. Choose a folder to group.")
+            self.footer_bar.set_status("Choose an available photo folder to group photos.")
+            return
+        if is_organize and not advanced_folder_run:
             self.run_gallery_organize()
             return
         if not self._clustering_ready_for_action():
@@ -3022,7 +3816,13 @@ class ProductionClusterApp(QMainWindow):
             errorBox("Busy", "Wait for storage cleanup to finish before starting a new clustering run.")
             return
         try:
-            request = self._build_request()
+            request = replace(
+                self._build_request(),
+                directory=folder_scope.primary_root,
+                source_roots=list(folder_scope.roots),
+            )
+            if not tag_filtered:
+                request = replace(request, tag_filter=[], tag_match="Any")
         except Exception as exc:
             LOGGER.exception("Failed to build clustering request")
             errorBox("Organize could not start", str(exc))
@@ -3050,6 +3850,11 @@ class ProductionClusterApp(QMainWindow):
             errorBox("Busy", "A production clustering run is already active.")
 
     def _prepare_request_model_downloads(self, request: ProductionClusterRequest) -> ProductionClusterRequest | None:
+        if request.performance_profile == SMALL_MACHINE_PROFILE:
+            if self.model_asset_service.find_bundle("fast_preview") is None:
+                self.photo_gallery.set_status("Small machine needs the Fast Preview CPU ONNX asset. Open Clustering Models to locate model assets.")
+                return None
+            return replace(request, allow_model_downloads=False, use_onnx=True)
         plan = self.model_asset_service.build_download_plan(
             request.embedding_models,
             generate_cluster_meanings=bool(request.generate_cluster_meanings),
@@ -3194,21 +3999,31 @@ class ProductionClusterApp(QMainWindow):
         report = self._startup_readiness_report
         policy = getattr(report, "execution_policy", None) or self.execution_policy
         requested_mode = str(request.preferred_execution_mode or "auto").strip().lower()
-        if str(getattr(policy, "preferred_mode", "auto") or "auto").strip().lower() != requested_mode:
+        if (
+            str(getattr(policy, "preferred_mode", "auto") or "auto").strip().lower() != requested_mode
+            and requested_mode != "cpu"
+        ):
             message = "Runtime settings changed. Wait for the background readiness check, then retry."
             self.footer_bar.set_status(message)
             self._set_activity("Runtime checking…")
             self._begin_startup_readiness_check()
             return False
         self.execution_policy = policy
-        if policy.cuda_required_unavailable:
+        if policy.cuda_required_unavailable and requested_mode != "cpu":
             message = policy.error or policy.reason or "CUDA was requested, but no compatible CUDA runtime is available."
             self.footer_bar.set_status(message)
             self._set_activity("CUDA unavailable")
             errorBox("CUDA unavailable", message)
             return False
         self.current_run_origin = str(run_origin or "folder")
+        self._active_grouping_target = tuple(request.source_paths or ()) if request.automatic_grouping else ()
+        self._update_workflow_readiness_notice()
         self._active_cluster_directory = str(request.directory or "")
+        self._active_cluster_roots = tuple(request.source_roots or ())
+        self._active_submitted_photo_count = len(request.source_paths or ())
+        self._grouping_folder_caption = (
+            self._folder_run_caption(self._active_cluster_roots) if self.current_run_origin == "folder" else ""
+        )
         self._active_cluster_scope_signature = (
             PathScope.from_paths(request.source_roots, resolve_symlinks=False).signature
             if request.source_roots
@@ -3237,12 +4052,14 @@ class ProductionClusterApp(QMainWindow):
         )
         self.gallery_pane.set_membership_context({}, {})
         self.gallery_pane.update_gallery([])
+        self._sync_advanced_organize_controls()
         self.gallery_pane.inspector_context_provider = self._main_gallery_context_for_path
         self.footer_bar.set_metrics("")
         self.footer_bar.set_status("Preparing clustering run...")
         self._set_activity("Preparing clustering run...")
         source_reads = tuple(request.source_paths or request.source_roots or ([request.directory] if request.directory else ()))
         preferred_mode = str(request.preferred_execution_mode or "auto").strip().lower()
+        uses_gpu = preferred_mode != "cpu" and policy.uses_cuda
 
         def _start(job_id: int, use_cpu_fallback: bool) -> None:
             self._coordinated_process_job_ids.add(job_id)
@@ -3260,8 +4077,8 @@ class ProductionClusterApp(QMainWindow):
             JobSpec(
                 "Organizing photos",
                 origin="Organize",
-                uses_gpu=preferred_mode != "cpu",
-                cpu_fallback=preferred_mode == "auto",
+                uses_gpu=uses_gpu,
+                cpu_fallback=uses_gpu and preferred_mode == "auto",
                 source_reads=source_reads,
                 data_home_write=True,
                 model_cache_read=True,
@@ -3310,13 +4127,22 @@ class ProductionClusterApp(QMainWindow):
         )
         self.footer_bar.set_clear_storage_enabled(not self._background_runtime_work_active(), reason=reason)
 
-    def _start_request_preflight(self, request: ProductionClusterRequest) -> None:
+    def _start_request_preflight(
+        self, request: ProductionClusterRequest, *, download_approved: bool = False, resources_confirmed: bool = False,
+    ) -> None:
         self._cancel_request_preflight()
+        self._update_workflow_readiness_notice()
         self._preflight_generation += 1
         generation = self._preflight_generation
+        scope_signature = self._available_photo_scope().signature
         self._set_running_state(True)
-        self.footer_bar.set_status("Scanning active roots...")
-        self._set_activity("Preparing clustering run...")
+        self._grouping_folder_caption = (
+            self._folder_run_caption(request.source_roots) if not request.automatic_grouping and not request.tag_filter else ""
+        )
+        self.footer_bar.set_status("Scanning selected photo folders…")
+        self._show_grouping_progress("Checking photos…", -1)
+        if self._active_workspace == "clustering":
+            self._set_activity("Preparing clustering run...")
         self._update_footer_storage_state()
         request_copy = replace(request)
         source_admission_policy = self._source_admission_policy()
@@ -3325,6 +4151,38 @@ class ProductionClusterApp(QMainWindow):
             from app.services.discovery import ImageDiscoveryService
             from app.services.embedding_index import EmbeddingIndexService
 
+            if request_copy.automatic_grouping:
+                paths = tuple(dict.fromkeys(request_copy.source_paths or ()))
+                if len(paths) < 2:
+                    raise ValueError("Choose at least two photos before grouping.")
+                scope = PathScope.from_paths(request_copy.source_roots)
+                fingerprints = []
+                unavailable = []
+                for index, path in enumerate(paths, start=1):
+                    raise_if_cancelled(cancel_check)
+                    try:
+                        stat_result = Path(path).stat() if scope.contains(path) else None
+                        if stat_result is None or not S_ISREG(stat_result.st_mode):
+                            unavailable.append(path)
+                        elif source_admission_policy.decide(path, stat_result=stat_result).admitted:
+                            fingerprints.append((path, int(stat_result.st_mtime_ns), int(stat_result.st_size)))
+                        else:
+                            unavailable.append(path)
+                    except OSError:
+                        unavailable.append(path)
+                    if index == len(paths) or index % 128 == 0:
+                        progress(index * 100 // len(paths), f"Checked {index:,} of {len(paths):,} photos")
+                resources = detect_system_resources()
+                return PreparedRunPayload(
+                    request=replace(
+                        request_copy, source_paths=[entry[0] for entry in fingerprints],
+                        source_fingerprints=fingerprints,
+                        source_snapshot_key=EmbeddingIndexService.build_snapshot_key_from_fingerprints(sorted(fingerprints)),
+                    ),
+                    run_origin="gallery", discovered_count=len(paths), matched_count=len(fingerprints),
+                    available_memory_bytes=resources.available_memory_bytes, logical_cpu_count=resources.logical_cpu_count,
+                    cache_free_bytes=_cache_volume_free_bytes(self.settings.cache_dir), unavailable_paths=tuple(unavailable),
+                )
             progress(-1, "Scanning active roots...")
             discovery_service = ImageDiscoveryService(admission_policy=source_admission_policy)
             if request_copy.source_roots:
@@ -3342,7 +4200,11 @@ class ProductionClusterApp(QMainWindow):
                     cancel_check=cancel_check,
                 )
             raise_if_cancelled(cancel_check)
+            if discovered.unavailable_roots:
+                names = ", ".join(Path(root).name or root for root in discovered.unavailable_roots)
+                raise ValueError(f"Folder unavailable · {names}. Choose an available folder and try again.")
             discovered_count = int(discovered.image_count)
+            preflight_resources = detect_system_resources()
             if discovered_count == 0:
                 raise ValueError("No images were discovered in the active roots.")
             progress(10, f"Active-root scan complete: {discovered_count} image(s) discovered.")
@@ -3355,8 +4217,13 @@ class ProductionClusterApp(QMainWindow):
                     requested_set = set(requested_paths)
                     source_paths = [path for path in discovered.paths if path in requested_set]
                     source_fingerprints = [fingerprint for fingerprint in discovered.fingerprints if fingerprint[0] in requested_set]
+                    if len(source_paths) != len(requested_set):
+                        raise ValueError(
+                            "One or more selected photos are no longer available in the active roots. "
+                            "Refresh the folder, review the selection, and try again."
+                        )
                     if len(source_paths) < 2:
-                        raise ValueError("The displayed gallery changed before organizing could start. Refresh the folder and try again.")
+                        raise ValueError("Select at least two available photos before organizing.")
                 snapshot_key = (
                     EmbeddingIndexService.build_snapshot_key_from_fingerprints(source_fingerprints)
                     if requested_paths
@@ -3372,6 +4239,9 @@ class ProductionClusterApp(QMainWindow):
                     run_origin="gallery" if requested_paths else "folder",
                     discovered_count=discovered_count,
                     matched_count=len(source_paths),
+                    available_memory_bytes=preflight_resources.available_memory_bytes,
+                    logical_cpu_count=preflight_resources.logical_cpu_count,
+                    cache_free_bytes=_cache_volume_free_bytes(self.settings.cache_dir),
                 )
 
             def _tag_progress(value: int, status: str) -> None:
@@ -3415,6 +4285,9 @@ class ProductionClusterApp(QMainWindow):
                 run_origin="tag_filter",
                 discovered_count=discovered_count,
                 matched_count=matched_count,
+                available_memory_bytes=preflight_resources.available_memory_bytes,
+                logical_cpu_count=preflight_resources.logical_cpu_count,
+                cache_free_bytes=_cache_volume_free_bytes(self.settings.cache_dir),
             )
 
         job = AsyncJob(_run)
@@ -3442,13 +4315,39 @@ class ProductionClusterApp(QMainWindow):
             self._preflight_job_id = None
             if preflight_job_id is not None:
                 self.job_manager.finish(preflight_job_id, status="finished")
-            if not self._confirm_large_folder_if_needed(payload.request):
+            if payload.unavailable_paths and not self._confirm_remaining_grouping_photos(payload):
+                self.photo_gallery.set_grouping_stage("Grouping stopped. Some selected photos are unavailable.")
+                self._set_running_state(False)
+                _cleanup()
+                return
+            if not resources_confirmed and not self._confirm_large_folder_if_needed(
+                payload.request,
+                available_memory_bytes=payload.available_memory_bytes,
+                logical_cpu_count=payload.logical_cpu_count,
+                cache_free_bytes=payload.cache_free_bytes,
+            ):
                 self.footer_bar.set_status("Organizing was cancelled before analysis.")
+                self.photo_gallery.set_grouping_stage("Grouping cancelled.")
                 self._set_activity("Cancelled")
                 self._set_running_state(False)
                 _cleanup()
                 return
-            prepared_request = self._prepare_request_model_downloads(payload.request)
+            run_cpu_only = self._large_run_cpu_only_requested
+            selected_request = self._request_for_confirmed_large_run(payload.request)
+            self._large_run_cpu_only_requested = False
+            current_scope = self._available_photo_scope()
+            if (
+                selected_request.automatic_grouping and scope_signature != current_scope.signature
+                or not set(selected_request.source_roots).issubset(current_scope.roots)
+            ):
+                self.photo_gallery.set_grouping_stage("A grouping folder is unavailable. Choose photos and group again.")
+                self._set_running_state(False)
+                _cleanup()
+                return
+            prepared_request = (
+                replace(selected_request, allow_model_downloads=True)
+                if download_approved else self._prepare_request_model_downloads(selected_request)
+            )
             if prepared_request is None:
                 self._set_running_state(False)
                 _cleanup()
@@ -3461,10 +4360,13 @@ class ProductionClusterApp(QMainWindow):
                 self.footer_bar.set_status(
                     f"Folder ready: {payload.discovered_count} image(s). Starting clustering..."
                 )
+            if run_cpu_only:
+                self.footer_bar.set_status("Starting this run CPU only; CUDA and VRAM will not be used.")
             self._set_activity("Starting worker...")
             started = self._start_request_with_assets(prepared_request, run_origin=payload.run_origin)
             if not started:
                 self.footer_bar.set_status("Organizing could not start because another run is active.")
+                self.photo_gallery.set_grouping_stage("Grouping could not start. See Jobs for details.")
                 self._set_activity("Idle")
                 self._set_running_state(False)
             _cleanup()
@@ -3478,9 +4380,11 @@ class ProductionClusterApp(QMainWindow):
             if preflight_job_id is not None:
                 self.job_manager.finish(preflight_job_id, status="failed", error=message)
             self.footer_bar.set_status(f"Organizing could not start: {message}")
+            self.photo_gallery.set_grouping_stage(f"Grouping could not start. {message}")
             self._set_activity("Preflight failed")
             self._set_running_state(False)
-            errorBox("Organize could not start", message)
+            if not request_copy.automatic_grouping and not message.startswith("Folder unavailable"):
+                errorBox("Organize could not start", message)
             _cleanup()
 
         def _cancelled() -> None:
@@ -3492,11 +4396,16 @@ class ProductionClusterApp(QMainWindow):
             if preflight_job_id is not None:
                 self.job_manager.finish(preflight_job_id, status="cancelled")
             self.footer_bar.set_status("Clustering preparation cancelled.")
+            self._show_grouping_cancelled(request_copy.source_roots)
             self._set_activity("Cancelled")
             self._set_running_state(False)
             _cleanup()
 
-        job.progress.connect(lambda value, status: self._on_preflight_progress(job_id, value, status))
+        def _progress(value: int, status: str) -> None:
+            if _current_generation():
+                self._on_preflight_progress(self._preflight_job_id, value, status)
+
+        job.progress.connect(_progress)
         job.completed.connect(_done)
         job.failed.connect(_failed)
         job.cancelled.connect(_cancelled)
@@ -3530,10 +4439,42 @@ class ProductionClusterApp(QMainWindow):
         self._cancel_app_async_job(job)
         self._update_footer_storage_state()
 
+    @staticmethod
+    def _folder_run_caption(roots: list[str] | tuple[str, ...]) -> str:
+        if len(roots) == 1:
+            return Path(roots[0]).name or roots[0]
+        return counted(len(roots), "folder") if roots else ""
+
+    def _show_grouping_progress(self, stage: str, progress: int) -> None:
+        caption = self._grouping_folder_caption
+        self.photo_gallery.set_grouping_stage(f"{caption} · {stage}" if caption else stage, progress)
+
     def _on_preflight_progress(self, job_id: int | None, value: int, status: str) -> None:
-        self._set_activity(status)
+        self._show_grouping_progress("Checking photos…", value)
+        if self._active_workspace == "clustering":
+            self._set_activity(status)
         if job_id is not None:
             self.job_manager.update(job_id, progress=value, text=status)
+
+    def _confirm_remaining_grouping_photos(self, payload: PreparedRunPayload) -> bool:
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Selected photos unavailable")
+        dialog.setText(
+            f"{counted(len(payload.unavailable_paths), 'photo')} unavailable. "
+            f"{counted(payload.matched_count, 'photo')} ready to group."
+        )
+        dialog.setInformativeText("Photos may have moved, been deleted, or been excluded by source filters.")
+        paths = list(payload.unavailable_paths[:40])
+        if len(payload.unavailable_paths) > len(paths):
+            paths.append(f"… and {len(payload.unavailable_paths) - len(paths):,} more")
+        dialog.setDetailedText("\n".join(paths))
+        cancel = dialog.addButton("Cancel" if payload.matched_count >= 2 else "Close", QMessageBox.ButtonRole.RejectRole)
+        proceed = None
+        if payload.matched_count >= 2:
+            proceed = dialog.addButton(f"Group the remaining {payload.matched_count:,}", QMessageBox.ButtonRole.AcceptRole)
+        dialog.setDefaultButton(cancel)
+        dialog.exec()
+        return proceed is not None and dialog.clickedButton() is proceed
 
     def _restore_active_roots(self) -> tuple[str, ...]:
         raw_value = self.settings_store.value("workspace/active_roots", None)
@@ -3555,19 +4496,31 @@ class ProductionClusterApp(QMainWindow):
 
     def _update_scope_summary(self, scope: PathScope) -> None:
         if scope.is_empty:
-            text = "No active roots"
-            tooltip = "Choose one or more roots. No workspace will scan or root-scope search until then."
+            text = "No folder selected"
+            tooltip = "Choose one or more photo folders to browse and search."
         elif len(scope.roots) == 1:
-            text = f"1 active root · {Path(scope.primary_root).name or scope.primary_root}"
+            text = Path(scope.primary_root).name or scope.primary_root
             tooltip = scope.primary_root
         else:
-            text = f"{len(scope.roots)} active roots · includes subfolders"
+            text = counted(len(scope.roots), "folder")
             tooltip = "\n".join(scope.roots)
-        self.scope_summary_label.setText(text)
-        self.scope_summary_label.setToolTip(tooltip)
+        self._set_scope_header_text(text, tooltip)
         self.current_folder_label.setText(text)
         self.current_folder_label.setToolTip(tooltip)
         self.footer_bar.set_selected_folder(text)
+
+    def _set_scope_header_text(self, text: str, tooltip: str) -> None:
+        metrics = self.scope_summary_label.fontMetrics()
+        width = metrics.horizontalAdvance("Folder unavailable · MMMMMMMMMM")
+        self.scope_summary_label.setText(metrics.elidedText(text, Qt.TextElideMode.ElideRight, width))
+        self.scope_summary_label.setToolTip(tooltip)
+
+    def _sync_scope_strip_visibility(self) -> None:
+        self.workspace_subnav_row.setVisible(any(
+            not control.isHidden() for control in (
+                self.workspace_subnav, self.scope_summary_label, self.performance_badge, self.recover_operation_button,
+            )
+        ))
 
     def _on_directory_changed(self, directory: str) -> None:
         """Compatibility entry point for older callers that set one folder."""
@@ -3576,6 +4529,9 @@ class ProductionClusterApp(QMainWindow):
 
     def _on_active_scope_changed(self, value: object) -> None:
         scope = value if isinstance(value, PathScope) else PathScope.from_paths(value if isinstance(value, (list, tuple, set)) else ())
+        if scope.roots and self._workspace_group(self._active_workspace) == "library" and not self._restore_active_roots():
+            self._workspace_sections["library"] = "all_photos"
+            self.settings_store.setValue("workspace/library_section", "all_photos")
         self.settings_store.setValue("workspace/active_roots", json.dumps(list(scope.roots)))
         self.settings_store.setValue("workspace/selected_folder", scope.primary_root)
         changed_history = False
@@ -3583,55 +4539,157 @@ class ProductionClusterApp(QMainWindow):
             changed_history = self.recent_folder_history.record_verified(root) or changed_history
         if changed_history:
             self._refresh_recent_folder_menus()
-        self._update_scope_summary(scope)
+        self._show_unavailable_photo_roots(tuple(root for root in self._unavailable_photo_roots if root in scope.roots))
+        if scope.is_empty or self._packaged_launch_smoke:
+            self._folder_probe_timer.stop()
+        else:
+            self._folder_probe_timer.start()
+        self._invalidate_photo_scope_views()
+        self._load_gallery_scope(scope)
+        self._apply_startup_workflow_gate()
+        self._refresh_workspace_ui()
+
+    def _available_photo_scope(self) -> PathScope:
+        """Return the current scope used by photo queries and workflows."""
+        active = self.source_pane.active_scope
+        return PathScope(tuple(root for root in active.roots if root not in self._unavailable_photo_roots))
+
+    def _invalidate_photo_scope_views(self, *, clear_stale: bool = False) -> None:
+        self._pending_face_review_paths = ()
+        self._guided_review_requested = False
+        self._managed_person_request = ""
         self._photo_set_route = None
+        self._cancel_pending_organize_request()
+        self.photo_gallery.set_grouping_stage("")
         self.photo_gallery.set_photo_set_route()
         if self.faces_pane is not None:
-            self.faces_pane.current_scope_roots_provider = lambda: self.source_pane.active_scope.roots
-            if scope.primary_root and self.faces_pane.face_folder_path.text().strip() != scope.primary_root:
-                self.faces_pane.face_folder_path.blockSignals(True)
-                self.faces_pane.face_folder_path.setText(scope.primary_root)
-                self.faces_pane.face_folder_path.blockSignals(False)
             self.faces_pane.active_scope_changed()
         if self.names_pane is not None:
             self.names_pane.active_scope_changed()
         if self.tags_pane is not None and self._active_workspace == "tags":
             self.tags_pane.refresh()
         if self.library_pane is not None:
-            self.library_pane.active_scope_changed()
-        self._load_gallery_scope(scope)
+            self.library_pane.active_scope_changed(clear_stale=clear_stale)
+        self.people_workflow.scope_changed(self._available_photo_scope())
+
+    def _check_photo_folder_availability(self) -> None:
+        """Probe directory access off the UI thread, with one check in flight."""
+        scope = self.source_pane.active_scope
+        if self._is_shutting_down or scope.is_empty or self._folder_probe_job is not None:
+            return
+        generation = self._gallery_discovery_generation
+
+        def _run(_progress, cancel):
+            unavailable = []
+            for root in scope.roots:
+                raise_if_cancelled(cancel)
+                if not photo_root_is_available(root):
+                    unavailable.append(root)
+            return tuple(unavailable)
+
+        def cleanup(*_args):
+            self._folder_probe_job = None
+            self._folder_probe_thread = None
+
+        def publish(roots):
+            if self._is_shutting_down or generation != self._gallery_discovery_generation:
+                return
+            if roots != self._unavailable_photo_roots:
+                self._apply_photo_folder_availability(roots)
+
+        job = AsyncJob(_run)
+        self._folder_probe_job = job
+        job.completed.connect(publish)
+        job.completed.connect(cleanup)
+        job.failed.connect(cleanup)
+        job.cancelled.connect(cleanup)
+        # A blocked photo workload must not delay detection of a disconnected source.
+        thread = start_job_in_thread(job)
+        self._folder_probe_thread = thread
+        self._retain_async_refs(job, thread)
+        thread.finished.connect(lambda: self._release_async_refs(job, thread))
+
+    def _apply_photo_folder_availability(self, roots: tuple[str, ...], *, rediscover: bool = True) -> None:
+        """Clear stale derived views and cancel work when selected folders disconnect."""
+        newly_unavailable = tuple(root for root in roots if root not in self._unavailable_photo_roots)
+        self._show_unavailable_photo_roots(roots)
+        available = self._available_photo_scope()
+        retained = tuple(
+            path for path in self._gallery_paths
+            if any(normalized_path_is_within_scope(path, root) for root in available.roots)
+        )
+        if newly_unavailable:
+            self.work_coordinator.cancel_for_unavailable_sources(
+                newly_unavailable, skip_job_id=self._latest_photo_discovery_job_id,
+            )
+            self._cancel_request_preflight()
+            self._cancel_pending_organize_request()
+            self._pending_model_download_run = None
+            self._cancel_cluster_tag_context_refresh()
+            self.cluster_data = {}
+            self.membership_by_image = {}
+            self.metrics_by_backend = {}
+            self.cluster_explanations = {}
+            self.cluster_meanings = {}
+            self.cluster_tag_summaries = {}
+            self.cluster_pane.update_clusters({})
+            self.gallery_pane.set_membership_context({}, {})
+            self.gallery_pane.update_gallery([])
+            self._main_gallery_context_overrides = {}
+        self._invalidate_photo_scope_views(clear_stale=bool(newly_unavailable))
+        if self._advanced_folder_target in newly_unavailable:
+            name = Path(self._advanced_folder_target).name
+            self.photo_gallery.set_grouping_stage(f"Folder unavailable · {name}. Choose a folder to group.")
+        self._sync_advanced_organize_controls()
         self._apply_startup_workflow_gate()
-        self._refresh_workspace_ui()
+        if rediscover:
+            self._load_gallery_scope(self.source_pane.active_scope, retained_paths=retained, preserve_index_jobs=True)
 
     def _load_gallery_folder(self, directory: str) -> None:
         """Compatibility wrapper for focused legacy callers/tests."""
 
         self._load_gallery_scope(PathScope.from_paths([directory], resolve_symlinks=False))
 
-    def _load_gallery_scope(self, scope: PathScope) -> None:
+    def _load_gallery_scope(
+        self, scope: PathScope, *, retained_paths: tuple[str, ...] = (), preserve_index_jobs: bool = False,
+    ) -> None:
         """Discover the active-root union in a worker without blocking Qt."""
         self._gallery_discovery_generation += 1
         generation = self._gallery_discovery_generation
+        if self._latest_photo_discovery_job_id is not None:
+            self.job_manager.set_action(self._latest_photo_discovery_job_id)
+            self._latest_photo_discovery_job_id = None
         previous = self._gallery_discovery_job
         if previous is not None:
             self._cancel_app_async_job(previous)
-        self._gallery_paths = []
+        self._gallery_paths = list(retained_paths)
         self._gallery_snapshot_key = ""
+        self.source_pane.set_root_discovery_counts({})
+        self.library_pane.begin_folder_discovery(
+            scope, retained_paths=retained_paths, unavailable_roots=self._unavailable_photo_roots,
+            preserve_index_jobs=preserve_index_jobs,
+        )
         if scope.is_empty:
             self.photo_gallery.set_empty_state("Choose active roots to show their photos.")
             return
-        self.photo_gallery.set_loading_state(f"Finding photos in {len(scope.roots)} active root(s)…")
+        if retained_paths:
+            self.photo_gallery.set_sections(
+                [GallerySection("all", retained_paths, kind="all", title="Available photos")],
+                status=counted(len(retained_paths), "photo"),
+            )
+        else:
+            self.photo_gallery.set_loading_state(f"Finding photos in {len(scope.roots)} active root(s)…")
         source_admission_policy = self._source_admission_policy()
-        recursive = bool(self.clustering_pane.recursive_checkbox.isChecked())
 
         def _run(progress, cancel_check):
             from app.services.discovery import ImageDiscoveryService
 
             result = ImageDiscoveryService(admission_policy=source_admission_policy).discover_roots_result(
                 list(scope.roots),
-                recursive=recursive,
+                recursive=True,
                 progress_callback=progress,
                 cancel_check=cancel_check,
+                on_photo_batch=lambda paths: self.photo_discovery_batch.emit(generation, paths),
             )
             sections: list[GallerySection] = []
             for root in scope.roots:
@@ -3646,7 +4704,11 @@ class ProductionClusterApp(QMainWindow):
                     sections.append(
                         GallerySection(f"root:{root}", tuple(paths), kind="all", title=Path(root).name or root)
                     )
-            return result, tuple(sections)
+            admitted = {path for section in sections for path in section.paths}
+            return replace(
+                result, paths=tuple(path for path in result.paths if path in admitted),
+                fingerprints=tuple(record for record in result.fingerprints if record[0] in admitted),
+            ), tuple(sections)
 
         job = AsyncJob(_run)
         self._gallery_discovery_job = job
@@ -3660,16 +4722,32 @@ class ProductionClusterApp(QMainWindow):
             if self._gallery_discovery_job is job:
                 self._gallery_discovery_job = None
 
+        discovery_job_id: int | None = None
+
         def _finished(payload) -> None:
             if generation != self._gallery_discovery_generation or self._is_shutting_down:
                 return
             result, sections = payload
+            if result.unavailable_roots != self._unavailable_photo_roots:
+                self._apply_photo_folder_availability(result.unavailable_roots, rediscover=False)
+            counts = dict.fromkeys(scope.roots, 0)
+            counts.update((section.section_id.removeprefix("root:"), len(section.paths)) for section in sections)
+            self.source_pane.set_root_discovery_counts(counts)
+            if discovery_job_id is not None:
+                if result.unavailable_roots:
+                    self.job_manager.set_action(discovery_job_id, "Locate folder…", self._locate_missing_photo_folder)
+                else:
+                    self.job_manager.set_action(discovery_job_id, "View photos", self._open_discovered_photos)
+            self.library_pane.finish_folder_discovery(scope, result)
             self._gallery_paths = list(getattr(result, "paths", ()) or ())
             self._gallery_snapshot_key = str(getattr(result, "snapshot_key", "") or "")
+            self.people_workflow.discovered(self._available_photo_scope(), tuple(self._gallery_paths))
             filtered_count = int(getattr(result, "filtered_count", 0) or 0)
             if not self._gallery_paths:
                 message = "No supported photos were found in the active roots."
-                if filtered_count:
+                if result.unavailable_roots:
+                    message = "Reconnect the missing photo folder or choose Locate folder to continue."
+                elif filtered_count:
                     message += f" {filtered_count} file(s) were excluded by the active source filters."
                 self.photo_gallery.set_empty_state(message, can_organize=False)
                 self._apply_startup_workflow_gate()
@@ -3677,9 +4755,8 @@ class ProductionClusterApp(QMainWindow):
             self.photo_gallery.set_sections(
                 list(sections) or [GallerySection("all", tuple(self._gallery_paths), kind="all", title="All photos")],
                 status=(
-                    f"Showing {len(self._gallery_paths)} photos across {len(scope.roots)} active root(s). "
-                    + (f"{filtered_count} file(s) excluded by source filters. " if filtered_count else "")
-                    + "Organize when you are ready."
+                    counted(len(self._gallery_paths), "photo")
+                    + (f" · {filtered_count:,} excluded by filters" if filtered_count else "")
                 ),
             )
             self._apply_startup_workflow_gate()
@@ -3687,12 +4764,21 @@ class ProductionClusterApp(QMainWindow):
         def _failed(message: str) -> None:
             if generation == self._gallery_discovery_generation and not self._is_shutting_down:
                 self.photo_gallery.set_empty_state(f"Could not read the active roots: {message}")
+                self.library_pane.fail_folder_discovery(f"Could not read photo folders: {message}")
+                if discovery_job_id is not None:
+                    self.job_manager.set_action(discovery_job_id, "Retry discovery", lambda: self._load_gallery_scope(scope))
+
+        def _cancelled() -> None:
+            self._pause_photo_discovery(generation)
+            if discovery_job_id is not None and generation == self._gallery_discovery_generation and not self._is_shutting_down:
+                self.job_manager.set_action(discovery_job_id, "Resume discovery", lambda: self._load_gallery_scope(scope))
 
         job.completed.connect(_finished)
         job.completed.connect(lambda _result: _cleanup())
         job.failed.connect(_failed)
         job.failed.connect(lambda _message: _cleanup())
         job.cancelled.connect(_cleanup)
+        job.cancelled.connect(_cancelled)
 
         def _launch(_use_cpu_fallback: bool = False) -> None:
             thread = start_job_in_thread(job)
@@ -3700,16 +4786,35 @@ class ProductionClusterApp(QMainWindow):
             self._gallery_discovery_thread = thread
             self._retain_async_refs(job, thread)
 
-        self._submit_app_async_job(
+        discovery_job_id = self._submit_app_async_job(
             job,
             JobSpec(
                 "Finding active-root photos",
-                origin="Organize",
+                origin="Photo folders",
                 io_bound=True,
                 source_reads=tuple(scope.roots),
             ),
             _launch,
         )
+        self._latest_photo_discovery_job_id = discovery_job_id
+
+    def _open_discovered_photos(self) -> None:
+        self._workspace_sections["library"] = "all_photos"
+        self.settings_store.setValue("workspace/library_section", "all_photos")
+        self.set_active_workspace("library")
+
+    def _append_discovered_photos(self, generation: int, paths: tuple[str, ...]) -> None:
+        if generation == self._gallery_discovery_generation and not self._is_shutting_down:
+            available = self._available_photo_scope()
+            self.library_pane.append_discovered_photos(tuple(
+                path for path in paths if not self._unavailable_photo_roots or any(
+                    normalized_path_is_within_scope(path, root) for root in available.roots
+                )
+            ))
+
+    def _pause_photo_discovery(self, generation: int) -> None:
+        if generation == self._gallery_discovery_generation and not self._is_shutting_down:
+            self.library_pane.fail_folder_discovery("Photo discovery stopped · Refresh to resume")
 
     @staticmethod
     def _unique_photo_paths(paths: list[str] | tuple[str, ...]) -> list[str]:
@@ -3753,11 +4858,10 @@ class ProductionClusterApp(QMainWindow):
             source=route.return_workspace,
             can_return=route.return_workspace != "clustering",
             can_review_faces=True,
-            can_analyze=True,
         )
         self.photo_gallery.set_sections(
             [GallerySection("route", route.paths, kind="photos", title=route.title)],
-            status=f"Showing {len(route.paths)} photo(s) from {route.source}. Select photos, then use the visible route actions.",
+            status=f"From {route.source}",
         )
         self.set_clustering_mode("basic")
         self.set_active_workspace("clustering")
@@ -3768,13 +4872,18 @@ class ProductionClusterApp(QMainWindow):
         """Drop only session routing; the selected-folder gallery remains durable."""
 
         self._photo_set_route = None
+        self.photo_gallery.set_grouping_stage("")
+        self._update_workflow_readiness_notice()
         self.photo_gallery.set_photo_set_route()
+        if self._clustering_mode == "advanced":
+            self.gallery_pane.update_gallery([])
+            self._sync_advanced_organize_controls()
         if not self._gallery_paths:
             self.photo_gallery.set_empty_state("Choose a folder to show its photos.")
         else:
             self.photo_gallery.set_sections(
                 [GallerySection("all", tuple(self._gallery_paths), kind="all", title="All photos")],
-                status=f"Showing {len(self._gallery_paths)} folder photo(s). Organize when you are ready.",
+                status=counted(len(self._gallery_paths), "folder photo"),
             )
         self.footer_bar.set_status("Returned to selected-folder photos.")
 
@@ -3804,6 +4913,16 @@ class ProductionClusterApp(QMainWindow):
         self.footer_bar.set_status(f"Preparing {len(selected_paths)} selected photo(s) for organizing…")
         self._start_request_preflight(request)
 
+    def _show_group_description_editor(self, cluster_key: str, paths: list[str]) -> None:
+        """Open the manual description editor for this exact displayed result group."""
+        members = self._unique_photo_paths(paths)
+        normalized_key = str(cluster_key or "").strip()
+        if not normalized_key or not members or self.library_pane is None:
+            return
+        self.set_active_workspace("cluster_context")
+        self.library_pane.show_cluster_description(normalized_key, members)
+        self.footer_bar.set_status(f"Editing the description for this {len(members)}-photo group.")
+
     def _review_photo_set_in_faces(self, paths: list[str]) -> None:
         selected_paths = tuple(self._unique_photo_paths(paths))
         if not selected_paths:
@@ -3829,13 +4948,12 @@ class ProductionClusterApp(QMainWindow):
         self._pending_face_review_paths = ()
 
     def run_gallery_organize(self) -> None:
-        if not self._clustering_ready_for_action():
-            return
         if self._run_request_active():
             errorBox("Busy", "Wait for the active clustering run to finish before organizing this gallery.")
             return
-        if len(self._gallery_paths) < 2:
-            self.photo_gallery.set_empty_state("Choose a folder with at least two photos before organizing.")
+        selected_paths = self.photo_gallery.selected_or_all_paths() or self._gallery_paths
+        if len(selected_paths) < 2:
+            errorBox("More photos needed", "Select at least two photos, or clear the selection to organize the current view.")
             return
         request = self._build_request()
         models = list(request.embedding_models or [])
@@ -3844,14 +4962,29 @@ class ProductionClusterApp(QMainWindow):
         request = replace(
             request,
             embedding_models=models[:1],
+            automatic_grouping=True,
+            outlier_policy="basic_similarity",
             clustering_backends=backends[:1],
             similarity_modes=modes[:1],
             similarity_mode=modes[0] if modes else request.similarity_mode,
             tag_filter=[],
-            source_paths=list(self._gallery_paths),
+            source_paths=list(selected_paths),
             generate_cluster_meanings=False,
             generate_cluster_explanations=False,
         )
+        if not self._grouping_model_is_ready(request):
+            self._pending_organize_request = request
+            self._pending_organize_scope_signature = self._available_photo_scope().signature
+            self._update_workflow_readiness_notice()
+            if self._startup_readiness_report is None:
+                self.footer_bar.set_status(
+                    f"Saved this {len(selected_paths)}-photo grouping request. It will continue after the local model check is ready."
+                )
+            else:
+                self.footer_bar.set_status(
+                    f"Saved this {len(selected_paths)}-photo grouping request. Install the selected model or choose an installed model to continue."
+                )
+            return
         self._gallery_primary_comparison_key = "::".join(
             (request.embedding_models[0], request.similarity_mode, request.clustering_backends[0])
         )
@@ -3860,12 +4993,12 @@ class ProductionClusterApp(QMainWindow):
 
     def _gallery_sections_from_clusters(self) -> list[GallerySection]:
         if not self.cluster_data:
-            return [GallerySection("all", tuple(self._gallery_paths), kind="all", title="All photos")]
+            return [] if self._active_grouping_target else [GallerySection("all", tuple(self._gallery_paths), kind="all", title="All photos")]
         comparison_key = self._gallery_primary_comparison_key
         if comparison_key not in self.cluster_data:
             comparison_key = next(iter(self.cluster_data))
         clusters = self.cluster_data.get(comparison_key, {})
-        gallery_paths = set(self._gallery_paths)
+        gallery_paths = set(self._active_grouping_target or self._gallery_paths)
         ordered = sorted(
             ((int(cluster_id), [path for path in paths if path in gallery_paths]) for cluster_id, paths in clusters.items()),
             key=lambda item: (item[0] == -1, -len(item[1]), item[0]),
@@ -3876,14 +5009,54 @@ class ProductionClusterApp(QMainWindow):
             if not paths:
                 continue
             used.update(paths)
+            summary = self.cluster_tag_summaries.get(comparison_key, {}).get(cluster_id)
+            group_tags = tuple(
+                str(tag).strip()
+                for tag, _count in (summary.top_tags[:5] if summary is not None else ())
+                if str(tag).strip()
+            )
+            meaning = self.cluster_meanings.get(comparison_key, {}).get(cluster_id)
+            suggested_labels = tuple(
+                label.label.strip()
+                for label in (meaning.labels[:3] if meaning is not None and meaning.status == "ok" else ())
+                if label.label.strip()
+            )
+            explanation = self.cluster_explanations.get(comparison_key, {}).get(cluster_id)
+            details: list[str] = []
+            if group_tags:
+                details.append(
+                    "Existing photo tags in this group: "
+                    + ", ".join(f"{tag} ({count})" for tag, count in summary.top_tags[:5])
+                )
+            if suggested_labels:
+                confidence = meaning.confidence if meaning is not None else ""
+                details.append(
+                    "Suggested visual labels"
+                    + (f" ({confidence.lower()} confidence)" if confidence else "")
+                    + ": "
+                    + ", ".join(suggested_labels)
+                )
+            if explanation is not None:
+                quality = explanation.cluster_quality_score
+                if quality is not None:
+                    details.append(f"Cluster quality score: {quality:.3f}")
+                if explanation.representative_images_note:
+                    details.append(explanation.representative_images_note)
+            title = "Photo group"
+            if cluster_id == -1:
+                title = "Ungrouped photos" if self._active_grouping_target else "Other photos"
             sections.append(
                 GallerySection(
                     section_id=f"cluster:{comparison_key}:{cluster_id}",
                     paths=tuple(paths),
                     kind="other" if cluster_id == -1 else "photos",
-                    title="Other photos" if cluster_id == -1 else "Photo group",
+                    title=title + (f" · {', '.join(suggested_labels[:2])}" if suggested_labels else ""),
+                    description="\n".join(details),
+                    tags=group_tags,
                 )
             )
+        if self._active_grouping_target:
+            return sections
         remaining = [path for path in self._gallery_paths if path not in used]
         if remaining:
             sections.append(GallerySection("other:unassigned", tuple(remaining), kind="other", title="Other photos"))
@@ -3895,6 +5068,7 @@ class ProductionClusterApp(QMainWindow):
         if self._model_download_job_id is not None or self.model_download_controller.is_running():
             return False
         requested_items = tuple(items)
+        self._set_download_workspaces([item.key for item in requested_items])
 
         def _start(job_id: int, _use_cpu_fallback: bool) -> None:
             self._coordinated_process_job_ids.add(job_id)
@@ -3928,7 +5102,48 @@ class ProductionClusterApp(QMainWindow):
         self._update_footer_storage_state()
         return True
 
+    def _update_task_download_progress(self, changed_job_id=None) -> None:
+        """Show active model acquisition on the workspace that uses those models."""
+        group = self._workspace_group(self._active_workspace)
+        if group == "organize" and self._pending_model_download_run is not None:
+            self.task_download_row.hide()
+            return
+        settings_downloads = {"Installing face inference pack": "people", "Installing model": "organize"}
+
+        def belongs(job):
+            return ((job.origin == "Models" and group in self._download_workspaces)
+                    or (job.origin == "Settings" and settings_downloads.get(job.label) == group))
+
+        if changed_job_id is not None:
+            changed = self.job_manager.get(changed_job_id)
+            if changed is None or not belongs(changed):
+                return
+        job = next((item for item in reversed(self.job_manager.active_jobs()) if belongs(item)), None)
+        bar = self.task_download_progress
+        self.task_download_row.setVisible(job is not None)
+        if job is None:
+            return
+        models = "face models" if group == "people" else "grouping models"
+        verb = "Installing" if job.origin == "Settings" else "Downloading"
+        title = f"{verb} {models}"
+        self.task_download_label.setText(title)
+        known = job.progress is not None
+        bar.setRange(0, 100 if known else 0)
+        if known:
+            bar.setValue(job.progress)
+        bar.setFormat("%p%")
+        bar.setToolTip(job.text or job.label)
+        bar.setAccessibleDescription(f"{title}. {job.text or job.label}")
+
+    def _set_download_workspaces(self, item_keys) -> None:
+        keys = [str(item).split(":text=", 1)[0].lower() for item in item_keys]
+        self._download_workspaces = {"people" if key == "facenet" else "organize" for key in keys}
+        if self._pending_model_download_run is not None:
+            self._download_workspaces.add("organize")
+
     def _on_model_download_started(self, item_keys: tuple) -> None:
+        self._set_download_workspaces(item_keys)
+        self._update_task_download_progress()
         job_id = self._model_download_job_id
         if job_id is None:
             job_id = self.job_manager.register_job(
@@ -3942,6 +5157,9 @@ class ProductionClusterApp(QMainWindow):
         self.job_manager.update(job_id, progress=-1, text="Cache lookup and download starting")
         self.footer_bar.set_status(status)
         self._set_activity("Downloading model assets...")
+        if self._pending_model_download_run is not None:
+            self._show_grouping_progress("Downloading grouping model…", -1)
+            self._update_workflow_readiness_notice()
         self._update_footer_storage_state()
 
     def _on_model_download_progress(self, value: int, status: str) -> None:
@@ -3949,6 +5167,8 @@ class ProductionClusterApp(QMainWindow):
         self._set_activity(status)
         if self._model_download_job_id is not None:
             self.job_manager.update(self._model_download_job_id, progress=value, text=status)
+        if self._pending_model_download_run is not None:
+            self._show_grouping_progress("Downloading grouping model…", value)
 
     def _finish_model_download_job(self, status: str, *, error: str = "", cache_text: str = "") -> None:
         job_id = self._model_download_job_id
@@ -4002,14 +5222,27 @@ class ProductionClusterApp(QMainWindow):
                 missing = ", ".join(verification.unavailable_items)
                 message = f"Model download finished, but the local readiness check still reports missing assets: {missing}."
                 self._set_running_state(False)
+                self.photo_gallery.set_status("Grouping models are still unavailable.")
                 self.footer_bar.set_status(message)
                 self._set_activity("Model verification failed")
                 errorBox("Model verification failed", message)
+                return
+            if not set(request.source_roots).issubset(self._available_photo_scope().roots):
+                self.photo_gallery.set_grouping_stage("Model ready. A grouping folder is unavailable. Choose a folder and try again.")
+                self._set_running_state(False)
+                return
+            if request.automatic_grouping or run_origin == "folder":
+                # Recheck the captured input after a potentially long download.
+                self._start_request_preflight(
+                    replace(request, source_paths=None) if run_origin == "folder" else request,
+                    resources_confirmed=True,
+                )
                 return
             self.footer_bar.set_status("Model cache verified. Starting clustering...")
             self._set_activity("Starting clustering worker...")
             if not self._start_request(replace(request, allow_model_downloads=False), run_origin=run_origin):
                 self._set_running_state(False)
+                self.photo_gallery.set_status("Grouping could not start.")
                 errorBox("Organize could not start", "The model cache is ready, but the organization worker could not start.")
             return
         if post_install_name:
@@ -4020,11 +5253,14 @@ class ProductionClusterApp(QMainWindow):
         post_install_name = self._active_post_install_model_name
         self._pending_model_download_run = None
         self._active_post_install_model_name = None
+        if self.faces_pane is not None:
+            self.faces_pane.cancel_pending_face_scan()
         self._finish_model_download_job("failed", error=message)
         self.footer_bar.set_status(f"Model download failed: {message}")
         self._set_activity("Model download failed")
         if pending_run is not None:
             self._set_running_state(False)
+            self.photo_gallery.set_grouping_stage(f"Grouping model download failed. {message}")
         self._refresh_footer_storage_usage()
         if not self._is_shutting_down and (pending_run is not None or post_install_name):
             errorBox("Model download failed", message)
@@ -4033,11 +5269,14 @@ class ProductionClusterApp(QMainWindow):
         pending_run = self._pending_model_download_run
         self._pending_model_download_run = None
         self._active_post_install_model_name = None
+        if self.faces_pane is not None:
+            self.faces_pane.cancel_pending_face_scan()
         self._finish_model_download_job("cancelled", cache_text="Cancelled; completed and partial cache files are retained")
         self.footer_bar.set_status("Model download cancelled. Cached files will be reused on retry.")
         self._set_activity("Model download cancelled")
         if pending_run is not None:
             self._set_running_state(False)
+            self.photo_gallery.set_grouping_stage("Grouping model download cancelled. Cached files will be reused.")
         self._refresh_footer_storage_usage()
 
     def _on_clustering_started(self) -> None:
@@ -4046,16 +5285,29 @@ class ProductionClusterApp(QMainWindow):
                 "Organizing photos", cancel_fn=self.session_controller.cancel, origin="Organize"
             )
         self.footer_bar.set_status("Organizing photos started.")
-        self._set_activity("Organizing photos…")
+        self._show_grouping_progress("Analyzing similarity…", -1)
+        if self._active_workspace == "clustering":
+            self._set_activity("Organizing photos…")
         self._update_footer_storage_state()
 
     def _on_clustering_progress(self, value: int, status: str) -> None:
-        self._set_activity(status)
+        stage = "Checking photos" if value < 0 else "Analyzing similarity" if value < 70 else "Building groups"
+        self._show_grouping_progress(f"{stage}…", value)
+        if self._active_workspace == "clustering":
+            self._set_activity(status)
         job_id = getattr(self, "_active_job_id", None)
         if job_id is not None:
             self.job_manager.update(job_id, progress=value, text=status)
 
     def _on_clustering_completed(self, payload: dict) -> None:
+        if (
+            not set(self._active_cluster_roots).issubset(self._available_photo_scope().roots)
+            or (self._active_grouping_target and self._active_cluster_scope_signature
+                and self._active_cluster_scope_signature != self._available_photo_scope().signature)
+        ):
+            self._on_clustering_cancelled()
+            return
+        self.photo_gallery.set_organize_status("")
         self.footer_bar.set_status("Photo organization finished.")
         job_id = getattr(self, "_active_job_id", None)
         prepared = payload.get("_prepared") if isinstance(payload.get("_prepared"), dict) else None
@@ -4072,14 +5324,15 @@ class ProductionClusterApp(QMainWindow):
             )
         )
         fallback_notice = f" CPU fallback: {'; '.join(fallback_reasons)}" if fallback_reasons else ""
-        if job_id is not None:
-            self._active_job_id = None
-            cache_status = f"CPU fallback: {'; '.join(fallback_reasons)}" if fallback_reasons else ""
-            self.job_manager.update(job_id, cache_status=cache_status)
-            if job_id in self._coordinated_process_job_ids:
-                self.work_coordinator.finish(job_id, status="finished")
-            else:
-                self.job_manager.finish(job_id, status="finished", cache_status=cache_status)
+        skipped_parts = []
+        for key, reason in (("skipped_decode", "could not be decoded"), ("skipped_oversize", "exceeded 25 megapixels")):
+            count = int(prepared["metrics"].get(key, 0) or 0)
+            if count:
+                skipped_parts.append(f"{counted(count, 'photo')} {reason}")
+        skipped_note = f" Skipped {', '.join(skipped_parts)}." if skipped_parts else ""
+        if skipped_note:
+            self.photo_gallery.set_organize_status(skipped_note.strip())
+        summary = skipped_note.strip()
         self.cluster_explanations = prepared["cluster_explanations"]
         self.cluster_meanings = prepared["cluster_meanings"]
         self.last_run_metrics = prepared["metrics"]
@@ -4099,11 +5352,64 @@ class ProductionClusterApp(QMainWindow):
             cluster_meanings=self.cluster_meanings,
         )
         self.gallery_pane.set_membership_context(self.membership_by_image, self.metrics_by_backend)
-        if self._gallery_paths and self._active_cluster_scope_signature == self.source_pane.active_scope.signature:
-            self.photo_gallery.set_sections(
-                self._gallery_sections_from_clusters(),
-                status="Photos organized by the current primary clustering result.",
+        group_count = 0
+        grouped_photo_count = 0
+        ungrouped_photo_count = 0
+        if (
+            self._clustering_mode == "basic"
+            and (self._gallery_paths or self._active_grouping_target)
+            and self._active_cluster_scope_signature == self._available_photo_scope().signature
+        ):
+            sections = self._gallery_sections_from_clusters()
+            group_count = sum(section.kind == "photos" for section in sections)
+            grouped_photo_count = sum(len(section.paths) for section in sections if section.kind == "photos")
+            ungrouped_photo_count = sum(len(section.paths) for section in sections if section.kind == "other")
+            if sections:
+                self.photo_gallery.set_sections(
+                    sections,
+                    status=counted(group_count, "photo group") if group_count else "No photo groups found.",
+                )
+            else:
+                self.photo_gallery.set_empty_state("None of the submitted photos could be analyzed.")
+            self.photo_gallery.back_to_folder_button.show()
+        if group_count == 0 and grouped_photo_count == 0 and ungrouped_photo_count == 0 and self.cluster_data:
+            count_key = self._gallery_primary_comparison_key
+            if count_key not in self.cluster_data:
+                count_key = next(iter(self.cluster_data))
+            result_clusters = self.cluster_data.get(count_key, {})
+            group_count = sum(bool(paths) for cluster_id, paths in result_clusters.items() if int(cluster_id) != -1)
+            grouped_photo_count = sum(
+                len(paths) for cluster_id, paths in result_clusters.items() if int(cluster_id) != -1
             )
+            ungrouped_photo_count = len(result_clusters.get(-1, result_clusters.get("-1", ())))
+        submitted = self._active_submitted_photo_count or len(self._active_grouping_target)
+        skipped = max(0, submitted - grouped_photo_count - ungrouped_photo_count)
+        outcome = counted(group_count, "group") if group_count else "No groups found"
+        visible_summary = outcome
+        if group_count:
+            visible_summary += f" · {grouped_photo_count:,} grouped"
+        if ungrouped_photo_count:
+            visible_summary += f" · {ungrouped_photo_count:,} ungrouped"
+        if skipped:
+            visible_summary += f" · {skipped:,} skipped"
+        job_outcome = f"{grouped_photo_count:,} grouped in {outcome}" if group_count else outcome
+        summary = f"{submitted:,} submitted · {job_outcome} · {ungrouped_photo_count:,} ungrouped · {skipped:,} skipped"
+        if skipped_parts:
+            summary += f" ({', '.join(skipped_parts)})"
+        self.photo_gallery.set_organize_status("")
+        if self._grouping_folder_caption:
+            visible_summary = f"{self._grouping_folder_caption} · {visible_summary}"
+        self.photo_gallery.set_grouping_stage(visible_summary)
+        self.photo_gallery.grouping_detail.setToolTip(summary)
+        if job_id is not None:
+            self._active_job_id = None
+            cache_status = f"CPU fallback: {'; '.join(fallback_reasons)}" if fallback_reasons else ""
+            self.job_manager.update(job_id, progress=100, text=summary or None, cache_status=cache_status)
+            if job_id in self._coordinated_process_job_ids:
+                self.work_coordinator.finish(job_id, status="finished")
+            else:
+                self.job_manager.finish(job_id, status="finished", cache_status=cache_status)
+        self._update_workflow_readiness_notice()
         if self._active_workspace == "clustering" and self._clustering_mode == "basic":
             self._reflow_main_splitter(force=True)
         self.gallery_pane.inspector_context_provider = self._main_gallery_context_for_path
@@ -4113,11 +5419,19 @@ class ProductionClusterApp(QMainWindow):
         if default_selection is not None:
             comparison_key, cluster_id = default_selection
             warm_note = " Worker kept warm for the next run." if self.session_controller.is_worker_warm() else ""
-            self.footer_bar.set_status(f"Photo organization finished. Showing {comparison_key} / group {cluster_id}.{fallback_notice}{warm_note}")
+            result_note = (
+                f"Grouping finished: {grouped_photo_count} photos in {group_count} groups; "
+                f"{ungrouped_photo_count} ungrouped. "
+            )
+            self.footer_bar.set_status(f"{result_note}Showing {comparison_key} / group {cluster_id}.{skipped_note}{fallback_notice}{warm_note}")
             self.update_gallery(comparison_key, cluster_id)
         else:
             warm_note = " Worker kept warm for the next run." if self.session_controller.is_worker_warm() else ""
-            self.footer_bar.set_status(f"Photo organization finished with no groups to preview.{fallback_notice}{warm_note}")
+            self.footer_bar.set_status(
+                f"Grouping finished: {grouped_photo_count} photos in {group_count} groups; "
+                f"{ungrouped_photo_count} ungrouped.{skipped_note}{fallback_notice}{warm_note}"
+            )
+            self._sync_advanced_organize_controls()
         self._set_activity("Refreshing tag summaries...")
         self._start_cluster_tag_context_refresh()
         if self.library_pane is not None:
@@ -4125,8 +5439,12 @@ class ProductionClusterApp(QMainWindow):
         self._refresh_footer_storage_usage()
 
     def _on_clustering_failed(self, message: str) -> None:
-        self.footer_bar.set_status(f"Photo organization failed: {message}")
-        self._set_activity("Failed")
+        paused = message.startswith(("Grouping paused to free memory.", "Grouping paused because the embedding cache"))
+        self.footer_bar.set_status(message if paused else f"Photo organization failed: {message}")
+        self.photo_gallery.set_organize_status(message if paused else "")
+        self.photo_gallery.set_grouping_stage(message if paused else f"Grouping failed. {message}")
+        if self._active_workspace == "clustering":
+            self._set_activity("Paused" if paused else "Failed")
         job_id = getattr(self, "_active_job_id", None)
         if job_id is not None:
             self._active_job_id = None
@@ -4135,10 +5453,21 @@ class ProductionClusterApp(QMainWindow):
             else:
                 self.job_manager.finish(job_id, status="failed", error=message)
         self._refresh_footer_storage_usage()
-        errorBox("Organize failed", message)
+        if not paused and not self._active_grouping_target:
+            errorBox("Organize failed", message)
+
+    def _show_grouping_cancelled(self, roots: list[str] | tuple[str, ...]) -> None:
+        missing_roots = set(roots) - set(self._available_photo_scope().roots)
+        if missing_roots:
+            names = ", ".join(Path(root).name or root for root in sorted(missing_roots))
+            self.photo_gallery.set_grouping_stage(f"Folder unavailable · {names}. Choose a folder to group.")
+        else:
+            self.photo_gallery.set_grouping_stage("Grouping cancelled.")
 
     def _on_clustering_cancelled(self) -> None:
         self.footer_bar.set_status("Photo organization cancelled.")
+        self.photo_gallery.set_organize_status("")
+        self._show_grouping_cancelled(self._active_cluster_roots)
         job_id = getattr(self, "_active_job_id", None)
         if job_id is not None:
             self._active_job_id = None
@@ -4151,18 +5480,26 @@ class ProductionClusterApp(QMainWindow):
             "run_origin": self.current_run_origin,
             "tag_match": self.current_tag_match,
         }
-        self._set_activity("Cancelled")
+        if self._active_workspace == "clustering":
+            self._set_activity("Cancelled")
         self._refresh_footer_storage_usage()
 
     def _set_running_state(self, running: bool) -> None:
         self.clustering_pane.set_running(running)
+        if hasattr(self, "organize_folder_picker"):
+            self.organize_folder_picker.setEnabled(not running)
+            if running:
+                self.advanced_group_button.setEnabled(False)
         self.source_pane.set_running(running)
         if hasattr(self, "photo_gallery"):
-            report = self._startup_readiness_report
+            self.photo_gallery.back_to_folder_button.setEnabled(not running)
+            if not running:
+                self.photo_gallery.set_organize_status("")
+                if not self.photo_gallery.grouping_progress.isHidden():
+                    self.photo_gallery.set_grouping_stage("")
             self.photo_gallery.organize_button.setEnabled(
                 (not running)
-                and len(self._gallery_paths) >= 2
-                and bool(report is not None and report.clustering_ready)
+                and len(self.photo_gallery.selected_or_all_paths()) >= 2
             )
         if not running:
             self._apply_startup_workflow_gate()
@@ -4172,6 +5509,7 @@ class ProductionClusterApp(QMainWindow):
         images = list(self.cluster_data.get(comparison_key, {}).get(int(cluster_id), []))
         self._set_activity(f"Showing {comparison_key} / cluster {cluster_id}")
         self.gallery_pane.update_gallery(images)
+        self._sync_advanced_organize_controls()
 
     def _on_image_selected(self, image_path: str) -> None:
         self.cluster_pane.update_membership(image_path, self.membership_by_image, self.metrics_by_backend)
@@ -4185,6 +5523,7 @@ class ProductionClusterApp(QMainWindow):
         removed = {str(path) for path in paths if path}
         if not removed:
             return
+        self.library_pane.update_discovered_paths(dict.fromkeys(removed, ""))
         self._gallery_paths = [path for path in self._gallery_paths if path not in removed]
         route = self._photo_set_route
         if route is not None:
@@ -4250,6 +5589,7 @@ class ProductionClusterApp(QMainWindow):
         }
         if not replacements:
             return
+        self.library_pane.update_discovered_paths(replacements)
         self._gallery_paths = [replacements.get(path, path) for path in self._gallery_paths]
         route = self._photo_set_route
         if route is not None:
@@ -4303,10 +5643,11 @@ class ProductionClusterApp(QMainWindow):
         self._start_cluster_tag_context_refresh()
 
     def _on_gallery_metadata_changed(self, paths: list[str]) -> None:
+        self.library_pane.refresh_changed_photo_metadata(paths)
         changed = {str(path) for path in paths if path}
         route = self._photo_set_route
         if route is not None and changed.intersection(route.paths):
-            self.photo_gallery.status_label.setText(
+            self.photo_gallery.set_status(
                 f"Metadata changed for {len(changed.intersection(route.paths))} routed photo(s). Source views are refreshing."
             )
         self.footer_bar.set_status("Refreshing cluster context after metadata changes...")
@@ -4343,10 +5684,92 @@ class ProductionClusterApp(QMainWindow):
         self.source_pane.set_basic_mode(normalized == "basic", running=self.session_controller.is_running())
         if self._active_workspace == "clustering":
             self._refresh_workspace_ui()
-            self._set_activity(f"{'Advanced' if normalized == 'advanced' else 'Basic'} mode ready")
+            self._set_activity(f"Organize switched to {normalized.title()} mode")
         else:
             self._sync_mode_buttons()
             self._sync_pane_toggle_buttons()
+
+    def _toggle_organize_options(self) -> None:
+        """Route between the photo-first Organize view and its existing advanced options pane."""
+
+        if self._clustering_mode == "advanced":
+            self._set_pane_visible("controls", not self._pane_visibility["controls"])
+        else:
+            self.set_clustering_mode("advanced")
+            self._set_pane_visible("controls", True)
+
+    def _organize_folder_scope(self) -> PathScope:
+        """Resolve the Advanced picker without broadening an unavailable choice."""
+        available = self._available_photo_scope()
+        target = self._advanced_folder_target
+        if not target:
+            return available
+        return PathScope((target,)) if target in available.roots else PathScope()
+
+    def _choose_organize_folder_target(self) -> None:
+        previous = self._advanced_folder_target
+        self._advanced_folder_target = self.organize_folder_picker.currentData() or ""
+        if previous and previous not in self._available_photo_scope().roots:
+            self.photo_gallery.set_grouping_stage("")
+        self._sync_organize_folder_picker()
+        self._apply_startup_workflow_gate()
+
+    def _sync_organize_folder_picker(self) -> None:
+        roots = self._available_photo_scope().roots
+        target = self._advanced_folder_target
+        target_unavailable = bool(target and target not in roots)
+        picker = self.organize_folder_picker
+        choices = [("All selected folders", "")]
+        names = [Path(root).name or root for root in roots]
+        choices.extend((name if names.count(name) == 1 else root, root) for name, root in zip(names, roots))
+        if target_unavailable:
+            choices.append((f"{Path(target).name or target} (unavailable)", target))
+        if choices != [(picker.itemText(index), picker.itemData(index)) for index in range(picker.count())]:
+            with QSignalBlocker(picker):
+                picker.clear()
+                for label, root in choices:
+                    picker.addItem(label, root)
+                    picker.setItemData(picker.count() - 1, root, Qt.ItemDataRole.ToolTipRole)
+                picker.setCurrentIndex(picker.findData(target))
+        picker.setToolTip(target or "Group all available selected folders")
+        in_advanced = self._active_workspace == "clustering" and self._clustering_mode == "advanced"
+        has_picker = len(roots) > 1 or target_unavailable
+        picker.setVisible(in_advanced and has_picker)
+        if len(roots) == 1:
+            name = Path(roots[0]).name or roots[0]
+            self.organize_folder_label.setText(self.organize_folder_label.fontMetrics().elidedText(
+                name, Qt.TextElideMode.ElideRight, self.organize_folder_label.maximumWidth()
+            ))
+            self.organize_folder_label.setToolTip(roots[0])
+        self.organize_folder_label.setVisible(in_advanced and len(roots) == 1 and not has_picker)
+
+    def _sync_organize_view_menu(self) -> None:
+        advanced = self._clustering_mode == "advanced"
+        showing_sections = self.clustering_gallery_stack.currentWidget() is self.photo_gallery
+        can_expand = showing_sections and self.photo_gallery.table.model().rowCount() > 0
+        self.expand_groups_action.setVisible(can_expand)
+        self.collapse_groups_action.setVisible(can_expand)
+        self.organize_view_separator.setVisible(can_expand and advanced)
+        self.organize_basic_action.setVisible(advanced)
+        self.organize_groups_action.setVisible(advanced and any(self.cluster_data.values()))
+        self.organize_groups_action.setText("Hide group list" if self._pane_visibility["details"] else "Show group list")
+        self.organize_view_button.setVisible(advanced or can_expand)
+
+    def _sync_advanced_organize_controls(self) -> None:
+        """Keep the active grouping command available outside both sidebars."""
+        advanced = self._active_workspace == "clustering" and self._clustering_mode == "advanced"
+        self.advanced_group_button.setVisible(advanced)
+        self.photo_gallery.organize_button.setVisible(not advanced)
+        self._sync_organize_folder_picker()
+        if self._active_workspace == "clustering":
+            has_results = bool(self.gallery_pane.images and self.cluster_data)
+            self.clustering_gallery_stack.setCurrentWidget(self.gallery_pane if advanced and has_results else self.photo_gallery)
+            if advanced:
+                self.photo_gallery.back_to_folder_button.setVisible(has_results or bool(self._photo_set_route))
+                show_details = self._pane_visibility["details"] and any(self.cluster_data.values())
+                if self.cluster_right_splitter.isHidden() == show_details:
+                    self._reflow_main_splitter(force=True)
+        self._sync_organize_view_menu()
 
     def _remember_visible_pane_widths(self) -> None:
         widths = self._layout_widths()
@@ -4371,18 +5794,9 @@ class ProductionClusterApp(QMainWindow):
             button.blockSignals(True)
             button.setChecked(bool(checked))
             button.blockSignals(False)
-        action_mapping = {
-            "source": getattr(self, "source_view_action", None),
-            "controls": getattr(self, "controls_view_action", None),
-            "details": getattr(self, "details_view_action", None),
-        }
-        for key, action in action_mapping.items():
-            if action is None:
-                continue
-            checked = mapping[key][1]
-            action.blockSignals(True)
-            action.setChecked(bool(checked))
-            action.blockSignals(False)
+        self.source_view_action.blockSignals(True)
+        self.source_view_action.setChecked(mapping["source"][1])
+        self.source_view_action.blockSignals(False)
 
     def _set_pane_visible(self, pane_key: str, visible: bool) -> None:
         visible = bool(visible)
@@ -4400,7 +5814,10 @@ class ProductionClusterApp(QMainWindow):
         self._pane_visibility[pane_key] = visible
         self._advanced_pane_visibility[pane_key] = visible
         self._sync_pane_toggle_buttons()
+        self._sync_advanced_organize_controls()
         self._reflow_main_splitter(force=True)
+        if pane_key == "controls" and not visible:
+            self.organize_options_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _reflow_main_splitter(self, *, force: bool = False) -> None:
         _ = force
@@ -4434,7 +5851,8 @@ class ProductionClusterApp(QMainWindow):
             return
 
         controls = min(widths["controls_max"], max(widths["controls"], int(self._pane_restore_widths["controls"]))) if self._pane_visibility["controls"] else 0
-        details = min(widths["details_max"], max(widths["details"], int(self._pane_restore_widths["details"]))) if self._pane_visibility["details"] else 0
+        show_details = self._pane_visibility["details"] and any(self.cluster_data.values())
+        details = min(widths["details_max"], max(widths["details"], int(self._pane_restore_widths["details"]))) if show_details else 0
         gallery = max(widths["gallery"], workspace - controls - details - 18)
         visible_side_total = controls + details
         if gallery + visible_side_total > workspace:
@@ -4448,7 +5866,7 @@ class ProductionClusterApp(QMainWindow):
                 details = max(widths["details"], remaining_for_sides)
             gallery = max(widths["gallery"], workspace - controls - details)
         self.clustering_pane.setVisible(self._pane_visibility["controls"])
-        self.cluster_right_splitter.setVisible(self._pane_visibility["details"])
+        self.cluster_right_splitter.setVisible(show_details)
         self.clustering_splitter.setSizes([controls, gallery, details])
 
     def apply_screen_geometry_constraints(self, available_size: tuple[int, int]) -> None:
@@ -4482,6 +5900,7 @@ class ProductionClusterApp(QMainWindow):
         self.jobs_widget.set_compact(compact)
         self.runtime_badge.set_compact(compact)
         self.feature_label.setVisible(not (self._screen_available_width <= 1280 and scale >= 150))
+        self.scope_summary_label.setMinimumHeight(self.edit_roots_button.sizeHint().height())
 
     def _queue_text_scale_reflow(self, _text_scale: int) -> None:
         if not self._is_shutting_down:
@@ -4507,12 +5926,16 @@ class ProductionClusterApp(QMainWindow):
         )
 
     def _layout_widths(self) -> dict[str, int]:
+        # Give the on-demand manager enough width for its actions at large text sizes.
+        scale = int(self.theme_manager.text_scale) if self.theme_manager is not None else 100
+        folder_width = 440 if scale >= 150 else 300
+        screen_width = int(self._screen_available_width or MIN_SUPPORTED_SCREEN_WIDTH)
         compact = int(self._screen_available_width or MIN_SUPPORTED_SCREEN_WIDTH) < COMPACT_LAYOUT_WIDTH
         if compact:
             return {
                 "window": min(COMPACT_LAYOUT_WIDTH, max(800, int(self._screen_available_width or 1080))),
-                "source": 240,
-                "source_max": 280,
+                "source": max(240, min(folder_width, screen_width - 744)),
+                "source_max": max(280, folder_width + 40),
                 "workspace": 720,
                 "controls": 240,
                 "controls_max": 320,
@@ -4527,8 +5950,8 @@ class ProductionClusterApp(QMainWindow):
         if medium:
             return {
                 "window": 1440,
-                "source": 280,
-                "source_max": 320,
+                "source": max(280, min(folder_width, screen_width - 924)),
+                "source_max": max(320, folder_width + 40),
                 "workspace": 900,
                 "controls": 300,
                 "controls_max": 380,
@@ -4541,8 +5964,8 @@ class ProductionClusterApp(QMainWindow):
             }
         return {
             "window": 1440,
-            "source": 320,
-            "source_max": 360,
+            "source": max(320, min(folder_width, screen_width - 1064)),
+            "source_max": max(360, folder_width + 40),
             "workspace": 1040,
             "controls": 380,
             "controls_max": 460,
@@ -4638,28 +6061,52 @@ class ProductionClusterApp(QMainWindow):
         running = self._tag_suggestion_job is not None
         if target is None:
             self.tags_pane.set_cluster_suggestion_state(
-                "Suggestions: select a group.", can_generate=False, can_apply=False
+                "Group context: select a result group to see its saved tags, generated labels, and description.",
+                can_generate=False,
+                can_apply=False,
             )
             return
+        comparison_key = str(target.source_context.get("comparison_key") or target.source_context.get("backend") or "")
+        try:
+            cluster_id = int(target.source_context.get("cluster_id", -1))
+        except (TypeError, ValueError):
+            cluster_id = -1
+        summary = self.cluster_tag_summaries.get(comparison_key, {}).get(cluster_id)
+        explanation = self.cluster_explanations.get(comparison_key, {}).get(cluster_id)
+        context_lines: list[str] = []
+        if summary is not None and summary.top_tags:
+            context_lines.append(
+                "Saved tags: " + ", ".join(f"{tag} ({count})" for tag, count in summary.top_tags[:5])
+            )
+        if explanation is not None:
+            if explanation.representative_images_note:
+                context_lines.append(explanation.representative_images_note)
+            if explanation.cluster_quality_score is not None:
+                context_lines.append(f"Cluster quality: {explanation.cluster_quality_score:.3f}")
+        if tags:
+            context_lines.append("Suggested tags: " + ", ".join(tags))
+        elif not running:
+            context_lines.append("Suggested tags are not available yet; choose Generate suggestions to create them.")
+        context = " | ".join(context_lines)
         if running:
             self.tags_pane.set_cluster_suggestion_state(
-                f"Generating suggestions for {target.label}…", can_generate=False, can_apply=False
+                f"{target.label} · generating suggestions…", can_generate=False, can_apply=False
             )
             return
         if tags:
             self.tags_pane.set_cluster_suggestion_state(
-                f"Suggestions for {target.label}: {', '.join(tags)}", can_generate=True, can_apply=True
+                f"{target.label} — {context}", can_generate=True, can_apply=True
             )
             return
         self.tags_pane.set_cluster_suggestion_state(
-            f"No suggestions for {target.label}. Generate them on demand.", can_generate=True, can_apply=False
+            f"{target.label} — {context}", can_generate=True, can_apply=False
         )
 
     def _run_tag_filter_from_tags_workspace(self, tags: list[str], match: str) -> None:
         if self.tags_pane is not None:
             self.tags_pane.set_filter(tags, match)
         self.set_active_workspace("clustering")
-        self.run_clustering()
+        self.run_clustering(tag_filtered=True)
 
     def generate_cluster_tag_suggestions(self) -> None:
         if self._tag_suggestion_job is not None:
@@ -4948,9 +6395,28 @@ class ProductionClusterApp(QMainWindow):
             parent=self if parent is None else parent,
         )
 
-    def open_settings_dialog(self, initial_tab: str | None = None) -> None:
+    def _offer_operation_recovery(self, operation_id: str) -> None:
+        """Keep the latest completed file operation accessible from any workspace."""
+        self._last_recovery_operation_id = operation_id
+        self.recover_operation_button.show()
+        self._sync_scope_strip_visibility()
+        self.library_pane.invalidate_recent_recovery()
+
+    def _open_duplicate_results(self) -> None:
+        self._workspace_sections["tools"] = "duplicates"
+        self.set_active_workspace("tools")
+
+    def open_settings_dialog(
+        self,
+        initial_tab: str | None = None,
+        *,
+        operation_id: str = "",
+        model_action: str = "",
+    ) -> bool:
         focus_return = QApplication.focusWidget()
         dialog = self._create_settings_dialog(parent=self)
+        if operation_id:
+            dialog.focus_recovery_operation(operation_id)
         appearance_snapshot = self._connect_settings_appearance_preview(dialog)
         dialog.runtime_rescanned.connect(self._begin_startup_readiness_check)
         if initial_tab:
@@ -4960,6 +6426,16 @@ class ProductionClusterApp(QMainWindow):
             }
             target_tab = aliases.get(str(initial_tab).casefold(), str(initial_tab))
             dialog.select_section(target_tab)
+        if model_action == "import_siglip":
+            dialog.request_siglip_import()
+        elif model_action == "download_siglip":
+            dialog.request_model_download("siglip")
+        elif model_action == "choose_face_models":
+            dialog._choose_external_face_model_root()
+        elif model_action == "install_recommended_faces":
+            pack = "edge" if self._small_machine_enabled() else "recommended"
+            dialog.face_model_pack_combo.setCurrentIndex(dialog.face_model_pack_combo.findData(pack))
+            QTimer.singleShot(0, dialog._install_selected_face_model_pack)
         dialog_result = dialog.exec()
         face_models_changed = bool(dialog.face_model_inventory_changed())
         if dialog_result != dialog.DialogCode.Accepted:
@@ -4969,13 +6445,14 @@ class ProductionClusterApp(QMainWindow):
                 self._begin_startup_readiness_check()
             self._refresh_workspace_ui()
             self._restore_focus_after_dialog(focus_return, self.settings_button)
-            return
+            return bool(face_models_changed)
         self._apply_settings_values(dialog.values())
         self.footer_bar.set_status("Production settings updated.")
         self._set_activity("Settings updated")
         self._refresh_footer_storage_usage()
         self._refresh_workspace_ui()
         self._restore_focus_after_dialog(focus_return, self.settings_button)
+        return True
 
     def _restore_focus_after_dialog(self, target: QWidget | None, fallback: QWidget) -> None:
         """Return keyboard users to the control that opened a modal surface."""
@@ -5028,29 +6505,60 @@ class ProductionClusterApp(QMainWindow):
         manager.set_text_scale(text_scale, persist=False)
         manager.set_preferences(theme, backdrop, persist=False)
 
+    def _queue_thumbnail_budget_prune(self) -> None:
+        """Bring the derived preview store toward a newly selected disk budget."""
+        service = self.gallery_pane.thumbnail_service
+        budget = self._resource_budgets.thumbnail_mib
+
+        def run(progress, cancelled):
+            if not cancelled() and self._resource_budgets.thumbnail_mib == budget:
+                progress(-1, "Removing older rebuildable thumbnails…")
+                service.prune_cache()
+
+        job = AsyncJob(run)
+
+        def _launch(_use_cpu):
+            thread = start_job_in_thread(job)
+            self._retain_async_refs(job, thread)
+            thread.finished.connect(lambda: self._release_async_refs(job, thread))
+            thread.finished.connect(lambda: defer_async_job_dispose(job))
+
+        self._submit_app_async_job(job, JobSpec(
+            "Applying thumbnail cache budget", origin="Storage", foreground=False,
+            io_bound=True, data_home_write=True,
+        ), _launch)
+
     def _apply_settings_values(self, values: dict[str, object]) -> None:
+        previous_thumbnail_budget = self._resource_budgets.thumbnail_mib
         previous_source_policy = self._source_admission_policy()
         for key, value in self.settings_registry.validate_values(values).items():
             self.settings_registry.set(self.settings_store, key, value)
         self.settings_store.sync()
+        self._resource_budgets = self._read_custom_budgets()
+        self._apply_custom_cpu_limit()
+        set_active_resource_budgets(self._resource_budgets)
+        self.session_controller.resource_budgets = self._resource_budgets
         if self.theme_manager is not None:
             self.theme_manager.configure(self.settings_store)
+        self._small_face_probe_requested = self._workspace_group(self._active_workspace) == "people"
         self._apply_runtime_status()
         self.work_coordinator.gpu_policy = self._gpu_conflict_policy()
+        self.work_coordinator.set_capacities(
+            cpu=self._scheduled_cpu_capacity(),
+            io=self._resource_budgets.jobs or (1 if self._small_machine_enabled() else 2),
+        )
         self._apply_workspace_preferences()
+        if self._resource_budgets.thumbnail_mib and self._resource_budgets.thumbnail_mib != previous_thumbnail_budget:
+            self._queue_thumbnail_budget_prune()
         self._apply_safety_state()
         self.session_controller.set_keep_worker_warm(self._keep_worker_warm())
         self._reload_face_services_from_settings()
         self._begin_startup_readiness_check()
         current_source_policy = self._source_admission_policy()
         if current_source_policy != previous_source_policy:
-            self._load_gallery_scope(self.source_pane.active_scope)
             if self.library_pane is not None:
                 self.library_pane.catalog.set_source_admission_policy(current_source_policy)
-                self.library_pane.status_label.setText(
-                    "Global source filters changed. Refreshing registered Library roots in a cancellable Job."
-                )
-                self.library_pane.scan_roots()
+            self._load_gallery_scope(self.source_pane.active_scope)
 
     def _reload_face_services_from_settings(self) -> None:
         if self.faces_pane is None:
@@ -5075,56 +6583,11 @@ class ProductionClusterApp(QMainWindow):
     def _post_startup_checks(self) -> None:
         if self._is_shutting_down or self._close_pending or not self.isVisible():
             return
-        self._maybe_show_first_run_setup()
-        if self._is_shutting_down:
-            return
+        if not self.settings_store.value("setup/completed", False, bool):
+            self.settings_store.setValue("setup/completed", True)
         self._maybe_show_last_crash_notice()
         self._refresh_health_badge()
         self._begin_startup_readiness_check()
-
-    def _maybe_show_first_run_setup(self) -> None:
-        if self.settings_store.value("setup/completed", False, bool):
-            return
-        dialog = FirstRunSetupDialog(self.settings_store, self.runtime_layout, self)
-        if dialog.exec() == dialog.DialogCode.Accepted:
-            values = dialog.values()
-            download_default_model = bool(values.get("models/download_default_after_setup"))
-            self._apply_settings_values(values)
-            self.footer_bar.set_status("First-run setup saved.")
-            self._set_activity("First-run setup saved")
-            if download_default_model:
-                self._pending_post_install_model_name = str(self.settings.default_model or "").strip()
-                self._post_install_timer.start(0)
-        else:
-            self.footer_bar.set_status("First-run setup skipped. Open Settings to change production defaults.")
-        self.settings_store.setValue("setup/completed", True)
-        self.settings_store.sync()
-
-    def _run_pending_post_install_model_download(self) -> None:
-        model_name = str(self._pending_post_install_model_name or "").strip()
-        self._pending_post_install_model_name = None
-        if not model_name:
-            return
-        self._start_post_install_model_download(model_name)
-
-    def _start_post_install_model_download(self, model_name: str) -> None:
-        model_name = str(model_name or self.settings.default_model).strip().lower()
-        if not model_name:
-            return
-        if self._model_download_job_id is not None or self.model_download_controller.is_running():
-            self.footer_bar.set_status("A model download is already active. Open Jobs to monitor or cancel it.")
-            return
-        self.settings_store.setValue("models/download_default_after_setup", False)
-        self.settings_store.sync()
-        require_text = model_name in TEXT_MODEL_ORDER
-        if self.model_asset_service.model_available_without_download(model_name, require_text=require_text):
-            self.footer_bar.set_status(f"{model_label(model_name)} is already available locally.")
-            self._set_activity("Model ready")
-            return
-        self._active_post_install_model_name = model_name
-        if not self._queue_model_download([ModelDownloadItem(model_name, require_text=require_text)]):
-            self._active_post_install_model_name = None
-            self.footer_bar.set_status("The model download could not start.")
 
     def _request_face_model_download(self, model_name: str) -> None:
         model_name = str(model_name or "facenet").strip().lower()
@@ -5151,10 +6614,14 @@ class ProductionClusterApp(QMainWindow):
             parent=self,
         ):
             self.footer_bar.set_status("Face-model installation cancelled. No download was started.")
+            if self.faces_pane is not None:
+                self.faces_pane.cancel_pending_face_scan()
             return
         self._active_post_install_model_name = model_name
         if not self._queue_model_download([ModelDownloadItem(model_name, require_text=require_text)]):
             self._active_post_install_model_name = None
+            if self.faces_pane is not None:
+                self.faces_pane.cancel_pending_face_scan()
             errorBox("Model download could not start", "Open Settings > Face Models and try the installation again.")
 
     def _maybe_show_last_crash_notice(self) -> None:
@@ -5668,18 +7135,16 @@ class ProductionClusterApp(QMainWindow):
         if self.tags_pane is not None:
             self.tags_pane.set_filter(tag_values, "All" if tag_match == "all" else "Any")
         self.set_active_workspace("clustering")
-        self.run_clustering()
+        self.run_clustering(tag_filtered=True)
 
     def _open_face_results_in_main_gallery(self, paths: list[str]) -> None:
         ordered_paths = list(dict.fromkeys(str(path) for path in paths if str(path or "").strip()))
         if not ordered_paths:
             return
-        self._open_photo_set_route(
+        self._open_photos_in_shared_viewer(
             ordered_paths,
-            source="Faces results",
-            title="Face results",
-            return_workspace="faces",
-            context_by_path=self._capture_face_context(ordered_paths),
+            self._capture_face_context(ordered_paths),
+            source="People",
         )
 
     def _append_face_results_to_main_gallery(self, paths: list[str]) -> None:
@@ -5697,15 +7162,16 @@ class ProductionClusterApp(QMainWindow):
 
     def _open_named_photos_in_gallery(self, paths: list[str], name: str) -> None:
         person_name = str(name or "").strip()
-        self._open_photo_set_route(
-            paths,
-            source=f"Names · {person_name}",
-            title=f"Photos named {person_name}",
-            return_workspace="names",
-            context_by_path={
+        ordered_paths = self._unique_photo_paths(paths)
+        if not ordered_paths:
+            return
+        self._open_photos_in_shared_viewer(
+            ordered_paths,
+            {
                 str(path): {"named_face": {"person_name": person_name}}
-                for path in self._unique_photo_paths(paths)
+                for path in ordered_paths
             },
+            source="People",
         )
 
     def _open_names_similar_faces_in_gallery(
@@ -5718,42 +7184,57 @@ class ProductionClusterApp(QMainWindow):
         ordered_paths = self._unique_photo_paths(paths)
         if not ordered_paths or not person_name:
             return
-        self._open_photo_set_route(
+        self._open_photos_in_shared_viewer(
             ordered_paths,
-            source=f"Names · similar to {person_name}",
-            title=f"Faces similar to {person_name}",
-            return_workspace="names",
-            context_by_path={
-                str(path): dict(context_by_path.get(str(path), {}) or {})
-                for path in ordered_paths
-            },
+            {str(path): dict(context_by_path.get(str(path), {}) or {}) for path in ordered_paths},
+            source="People",
         )
 
     def _open_tagged_photos_in_gallery(self, paths: list[str], tag: str) -> None:
         tag_name = str(tag or "").strip()
-        self._open_photo_set_route(
-            paths,
-            source=f"Tags · {tag_name}",
-            title=f"Photos tagged {tag_name}",
-            return_workspace="tags",
-            context_by_path={
-                str(path): {"tag_route": {"tag": tag_name}}
-                for path in self._unique_photo_paths(paths)
-            },
+        ordered_paths = self._unique_photo_paths(paths)
+        if not ordered_paths:
+            return
+        self._open_photos_in_shared_viewer(
+            ordered_paths,
+            {str(path): {"tag_route": {"tag": tag_name}} for path in ordered_paths},
+            source="Tags",
         )
 
     def _open_library_photos_in_gallery(self, paths: list[str], source: str) -> None:
         route_source = str(source or "Library").strip() or "Library"
-        self._open_photo_set_route(
-            paths,
-            source=f"Library · {route_source}",
-            title=route_source,
-            return_workspace="library",
-            context_by_path={
-                str(path): {"library_route": {"source": route_source}}
-                for path in self._unique_photo_paths(paths)
-            },
+        ordered_paths = self._unique_photo_paths(paths)
+        if not ordered_paths:
+            return
+        self._open_photos_in_shared_viewer(
+            ordered_paths,
+            {str(path): {"library_route": {"source": route_source}} for path in ordered_paths},
+            source="Library",
         )
+
+    def _open_photos_in_shared_viewer(
+        self,
+        paths: list[str],
+        source_context_by_path: dict[str, dict[str, object]],
+        *,
+        source: str,
+    ) -> None:
+        """Open a source workspace's exact result set in the shared Inspector."""
+
+        ordered_paths = self._unique_photo_paths(paths)
+        if not ordered_paths:
+            return
+
+        def _context_for_path(path: str) -> dict[str, object]:
+            context = self._gallery_context_for_path(str(path))
+            extra = source_context_by_path.get(str(path))
+            if isinstance(extra, dict):
+                context.update(extra)
+            return context
+
+        self.photo_gallery.open_photos(ordered_paths, _context_for_path)
+        self.footer_bar.set_status(f"Viewed {len(ordered_paths)} photo(s) from {source}.")
+        self._set_activity(f"Photo viewer · {source}")
 
     def _open_selected_cluster_in_gallery(self, target: SelectionTarget | None) -> None:
         if target is None:
@@ -5808,8 +7289,13 @@ class ProductionClusterApp(QMainWindow):
         # Model inventory is proportional filesystem work and belongs to the
         # readiness/Settings workers. The frequently refreshed header consumes
         # only their immutable state instead of scanning bundle directories.
-        if self._startup_readiness_report is not None:
-            notes.append("Model readiness: verified by the latest background check")
+        report = self._startup_readiness_report
+        if report is not None:
+            for workflow, ready, message in (
+                ("Organize", report.clustering_ready, report.clustering_message),
+                ("People detection and search", report.face_ready, report.face_message),
+            ):
+                (notes if ready else issues).append(f"{workflow}: {message}")
         elif self._startup_readiness_error:
             issues.append(f"Model readiness check failed: {self._startup_readiness_error}")
         else:
@@ -6116,8 +7602,8 @@ class ProductionClusterApp(QMainWindow):
         self.jobs_widget.shutdown()
         self._startup_check_timer.stop()
         self._startup_maintenance_timer.stop()
-        self._post_install_timer.stop()
-        self._pending_post_install_model_name = None
+        self._clustering_options_readiness_timer.stop()
+        self._folder_probe_timer.stop()
         self._pending_model_download_run = None
         self._active_post_install_model_name = None
         self._cancel_faces_workspace_load()
@@ -6138,6 +7624,7 @@ class ProductionClusterApp(QMainWindow):
             (self._names_init_job, self._names_init_thread),
             (self._tag_suggestion_job, self._tag_suggestion_thread),
             (self._gallery_discovery_job, self._gallery_discovery_thread),
+            (self._folder_probe_job, self._folder_probe_thread),
         )
         for job, thread in runtime_jobs:
             if job is None:
@@ -6265,6 +7752,12 @@ class ProductionClusterApp(QMainWindow):
             )
         self.settings_store.sync()
         super().closeEvent(event)
+        if event.isAccepted():
+            if self._resource_budgets.ram_mib:
+                self._resource_budgets = ResourceBudgets()
+                set_active_resource_budgets(self._resource_budgets)
+                self._apply_custom_cpu_limit()
+            self.shutdown_completed.emit()
 
     def _mark_shutting_down(self) -> None:
         self._is_shutting_down = True
@@ -6279,7 +7772,9 @@ class ProductionClusterApp(QMainWindow):
                 pass
         if self._active_job_id is not None:
             self.work_coordinator.cancel(self._active_job_id)
-        for timer_name in ("_startup_check_timer", "_startup_maintenance_timer", "_post_install_timer"):
+        for timer_name in (
+            "_startup_check_timer", "_startup_maintenance_timer", "_clustering_options_readiness_timer", "_post_install_timer",
+        ):
             timer = getattr(self, timer_name, None)
             if timer is None:
                 continue
@@ -6411,7 +7906,7 @@ def _build_gallery_context(
     return context
 
 
-def run(*, new_instance: bool = False) -> int:
+def run(*, new_instance: bool = False, small_machine: bool = False) -> int:
     configure_rotating_logging(RUNTIME_LAYOUT, force=True)
     startup_id = uuid.uuid4().hex[:8]
     LOGGER.info(
@@ -6463,7 +7958,10 @@ def run(*, new_instance: bool = False) -> int:
             theme_manager.resolved_theme,
             theme_manager.viewer_backdrop,
         )
-        window = ProductionClusterApp(RUNTIME_LAYOUT)
+        window = ProductionClusterApp(RUNTIME_LAYOUT, small_machine=True) if small_machine else ProductionClusterApp(RUNTIME_LAYOUT)
+        # A close that hid the window while workers drained may finish without
+        # Qt emitting lastWindowClosed for a second time.
+        window.shutdown_completed.connect(app.quit, Qt.ConnectionType.QueuedConnection)
         if coordinator is not None:
             coordinator.set_activation_handler(lambda: _activate_window(window))
             app.aboutToQuit.connect(coordinator.close)

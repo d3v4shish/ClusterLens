@@ -69,6 +69,27 @@ def test_gpu_conflict_requires_a_choice_then_can_use_cpu_fallback() -> None:
     assert manager.get(second).cache_status == "cpu-fallback"
 
 
+def test_unavailable_source_cancels_only_intersecting_jobs_before_dispatch() -> None:
+    manager = JobManager()
+    coordinator = WorkCoordinator(manager, cpu_capacity=1)
+    started = []
+    cancelled = []
+    start = lambda job_id, _cpu: started.append(job_id)
+    running = coordinator.submit(JobSpec("Scanning", source_reads=("/photos/drive-a/folder",)), start,
+                                 cancel=lambda: cancelled.append("scan"))
+    queued = coordinator.submit(JobSpec("Editing", source_writes=("/photos/drive-a/folder/a.jpg",)), start)
+    unrelated = coordinator.submit(JobSpec("Other drive", source_reads=("/photos/drive-ab",)), start)
+
+    coordinator.cancel_for_unavailable_sources(("/photos/drive-a",))
+
+    assert started == [running]
+    assert cancelled == ["scan"]
+    assert manager.get(queued).status == "cancelled"
+    assert manager.get(unrelated).status == "queued"
+    coordinator.finish(running, status="cancelled")
+    assert started == [running, unrelated]
+
+
 def test_queue_choice_under_ask_is_durable_for_that_job() -> None:
     manager = JobManager()
     coordinator = WorkCoordinator(manager, gpu_policy="ask")

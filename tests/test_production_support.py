@@ -319,6 +319,8 @@ class ProductionSupportTests(unittest.TestCase):
             ):
                 settings_mod._RUNTIME_BASE_DIR = None
                 window = ProductionClusterApp(activate_runtime_root("ProductionAsyncCloseTest"))
+                completed_shutdown: list[bool] = []
+                window.shutdown_completed.connect(lambda: completed_shutdown.append(True))
                 replacement = None
                 session_controller = window.session_controller
                 model_download_controller = window.model_download_controller
@@ -341,6 +343,7 @@ class ProductionSupportTests(unittest.TestCase):
                             any(retained_thread is thread for _job, retained_thread in window._retained_async_refs)
                         )
                         self.assertTrue(thread.isRunning())
+                        self.assertFalse(completed_shutdown)
                         window.close()
                         window.close()
                         self.assertEqual(1, production_app._CLOSE_PENDING_WINDOWS.count(window))
@@ -363,6 +366,7 @@ class ProductionSupportTests(unittest.TestCase):
 
                     self.assertIsNone(session_controller._process)
                     self.assertIsNone(model_download_controller._process)
+                    self.assertEqual([True], completed_shutdown)
 
                     replacement = ProductionClusterApp(
                         activate_runtime_root("ProductionAsyncCloseRestartTest")
@@ -910,7 +914,7 @@ class ProductionSupportTests(unittest.TestCase):
                     self.assertTrue(window.edit_roots_button.isHidden())
                     self.assertTrue(window.workspace_subnav.isHidden())
                     self.assertEqual("primary", window.empty_scope_edit_roots_button.property("kind"))
-                    self.assertIn("same active roots", window.empty_scope_panel.findChild(type(window.scope_summary_label), "noActiveRootsDetail").text())
+                    self.assertIn("including its subfolders", window.empty_scope_panel.findChild(type(window.scope_summary_label), "noActiveRootsDetail").text())
                     active_job_ids = {job.job_id for job in window.job_manager.active_jobs()}
 
                     for workspace_id in ("clustering", "faces", "tags", "library"):
@@ -1002,7 +1006,7 @@ class ProductionSupportTests(unittest.TestCase):
             DEFAULT_HUMAN_FACE_EMBEDDER_ID="builtin-embedder",
             BUILTIN_HUMAN_DETECTOR_ID="builtin-detector",
             BUILTIN_HUMAN_EMBEDDER_ID="builtin-embedder",
-            resolve_ready_face_pipeline_ids=lambda *_args: ("builtin-detector", "builtin-embedder"),
+            resolve_ready_face_pipeline_ids=lambda *_args, **_kwargs: ("builtin-detector", "builtin-embedder"),
             FaceIndexService=_SlowFaceIndexService,
         )
         policy = SimpleNamespace(cuda_required_unavailable=False)
@@ -1070,7 +1074,7 @@ class ProductionSupportTests(unittest.TestCase):
                         DEFAULT_HUMAN_FACE_EMBEDDER_ID="builtin-embedder",
                         BUILTIN_HUMAN_DETECTOR_ID="builtin-detector",
                         BUILTIN_HUMAN_EMBEDDER_ID="builtin-embedder",
-                        resolve_ready_face_pipeline_ids=lambda *_args: ("builtin-detector", "builtin-embedder"),
+                        resolve_ready_face_pipeline_ids=lambda *_args, **_kwargs: ("builtin-detector", "builtin-embedder"),
                         FaceIndexService=_service_factory,
                     )
                     qt_acknowledged: list[bool] = []
@@ -1091,7 +1095,7 @@ class ProductionSupportTests(unittest.TestCase):
     def test_gallery_result_partitioning_keeps_qt_responsive(self):
         from apps.pyqt_production.app import ProductionClusterApp
         from app.path_scope import PathScope
-        from app.services.discovery import ImageDiscoveryService
+        from app.services.discovery import DiscoveryResult, ImageDiscoveryService
 
         entered = Event()
         release = Event()
@@ -1105,7 +1109,7 @@ class ProductionSupportTests(unittest.TestCase):
                     self._wait_for_storage_idle(window)
                     root = str(Path(tmp) / "photos")
                     paths = tuple(f"{root}/{index:05d}.jpg" for index in range(5_000))
-                    result = SimpleNamespace(paths=paths, snapshot_key="fixed", filtered_count=0)
+                    result = DiscoveryResult(paths=paths, snapshot_key="fixed", image_count=len(paths))
                     original_contains = PathScope.contains
 
                     def _blocked_contains(scope, candidate):
@@ -1133,8 +1137,166 @@ class ProductionSupportTests(unittest.TestCase):
                     release.set()
                     window.close()
 
+    def test_first_folder_picker_opens_library_and_locates_a_missing_source(self):
+        from apps.pyqt_production.app import ProductionClusterApp
+        from ui.job_widgets import JobsDialog
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pictures = root / "pictures"
+            pictures.mkdir()
+            photo = pictures / "example.jpg"
+            Image.new("RGB", (8, 8)).save(photo)
+            settings_mod._RUNTIME_BASE_DIR = None
+            with patch.dict(os.environ, {"IMAGE_CLUSTERING_APP_DIR": str(root / "runtime")}, clear=False):
+                window = ProductionClusterApp(activate_runtime_root("ProductionFolderPickerTest"))
+                try:
+                    window.source_pane.set_active_roots(())
+                    with patch("apps.pyqt_production.app.QFileDialog.getExistingDirectory", return_value=str(pictures)):
+                        window.empty_scope_edit_roots_button.click()
+                    self.assertEqual((str(pictures),), window.source_pane.active_roots)
+                    self.assertEqual("library", window._active_workspace)
+                    self._wait_for(lambda: window.library_pane.gallery.images == [str(photo)])
+                    self._wait_for(lambda: window._gallery_discovery_job is None)
+                    job_id = window._latest_photo_discovery_job_id
+                    self.assertEqual("View photos", window.job_manager.get(job_id).action_label)
+                    dialog = JobsDialog(window.job_manager, window)
+                    dialog.table.selectRow(dialog._job_ids.index(job_id))
+                    self.assertEqual("View photos", dialog.job_action_button.text())
+                    window.set_active_workspace("clustering")
+                    dialog.job_action_button.click()
+                    self.assertEqual("library", window._active_workspace)
+                    dialog.shutdown()
+
+                    window.source_pane.set_active_roots([str(root / "missing")])
+                    self.assertFalse(window.job_manager.get(job_id).action_label)
+                    self._wait_for(lambda: not window.locate_photo_folder_button.isHidden())
+                    self.assertIn("missing", window.scope_summary_label.text())
+                    with patch("apps.pyqt_production.app.QFileDialog.getExistingDirectory", return_value=str(pictures)):
+                        window.locate_photo_folder_button.click()
+                    self.assertEqual((str(root / "missing"),), window.source_pane.active_roots)
+                    self.assertEqual("1 to add · 1 to remove", window.source_pane.draft_summary_label.text())
+                    window.source_pane.apply_draft_button.click()
+                    self.assertEqual((str(pictures),), window.source_pane.active_roots)
+                    self.assertTrue(window.locate_photo_folder_button.isHidden())
+                finally:
+                    window.close()
+
+    def test_unavailable_folder_cleans_up_active_views_and_reconnects(self):
+        from app.services.library_catalog import CatalogQuery
+        from apps.pyqt_production.app import ProductionClusterApp
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            available, removable, parked = (base / name for name in ("available", "removable", "parked"))
+            for folder in (available, removable):
+                folder.mkdir()
+                Image.new("RGB", (8, 8)).save(folder / "photo.jpg")
+            good_photo, disconnected_photo = (str(folder / "photo.jpg") for folder in (available, removable))
+            fixture_query = CatalogQuery(scope_paths=(str(available), str(removable)))
+            settings_mod._RUNTIME_BASE_DIR = None
+            with patch.dict(os.environ, {"IMAGE_CLUSTERING_APP_DIR": str(base / "runtime")}, clear=False):
+                window = ProductionClusterApp(activate_runtime_root("FolderAvailabilityTest"))
+                try:
+                    window.source_pane.set_active_roots((str(available), str(removable)))
+                    window._open_discovered_photos()
+                    self._wait_for(lambda: window.library_pane._folder_status == {
+                        str(available): "Ready", str(removable): "Ready",
+                    })
+                    self.assertCountEqual([good_photo, disconnected_photo], window.library_pane.gallery.images)
+                    self.assertEqual(2, window.library_pane.catalog.query_assets(fixture_query).total_count)
+                    removable.rename(parked)
+
+                    # Let the recurring check detect the missing directory while the app is open.
+                    self._wait_for(lambda: window._unavailable_photo_roots == (str(removable),), timeout_s=7)
+                    self._wait_for(lambda: window.library_pane._folder_status.get(str(available)) == "Ready")
+                    self.assertEqual([good_photo], window.library_pane.gallery.images)
+                    self.assertEqual([good_photo], window._gallery_paths)
+                    self.assertEqual((str(available),), window.library_pane._catalog_scope()[1])
+                    self.assertIn(str(removable), window.source_pane.active_roots)
+                    window._edit_active_roots()
+                    window.source_pane.select_root(str(removable))
+                    self.assertIn("Unavailable", window.source_pane.active_roots_list.currentItem().text())
+                    self.assertFalse(window.source_pane.locate_root_button.isHidden())
+                    self.assertFalse(window.source_pane.refresh_library_root_button.isEnabled())
+                    self.assertEqual(2, window.library_pane.catalog.query_assets(fixture_query).total_count)
+
+                    # Reconcile missing photos in the healthy directory even while the other root is offline.
+                    Path(good_photo).unlink()
+                    window._load_gallery_scope(window.source_pane.active_scope)
+                    self._wait_for(lambda: window.library_pane._folder_status.get(str(available)) == "Ready")
+                    self.assertEqual(1, window.library_pane.catalog.query_assets(fixture_query).total_count)
+                    self.assertEqual([], window.library_pane.gallery.images)
+
+                    parked.rename(removable)
+                    self._wait_for(lambda: window._unavailable_photo_roots == (), timeout_s=7)
+                    self._wait_for(lambda: window.library_pane.gallery.images == [disconnected_photo])
+                    self.assertTrue(window.source_pane.locate_root_button.isHidden())
+                    Path(disconnected_photo).unlink()
+                    removable.rmdir()
+                    self._wait_for(lambda: window._unavailable_photo_roots == (str(removable),), timeout_s=7)
+                    self.assertEqual([], window.library_pane.gallery.images)
+                    self.assertIn(str(removable), window.source_pane.active_roots)
+                finally:
+                    window.close()
+
+    def test_footer_follows_jobs_from_the_selected_workspace(self):
+        from ui.footer_bar import WorkspaceFooter
+        from ui.job_manager import JobManager
+        from ui.job_presentation import JobPresentationController
+
+        jobs = JobManager()
+        footer = WorkspaceFooter()
+        presentation = JobPresentationController(jobs, footer)
+        library = jobs.register_job("Finding photos", origin="Library")
+        people = jobs.register_job("Detecting faces", origin="People")
+        jobs.update(library, progress=11)
+        jobs.update(people, progress=22)
+        presentation.set_origins("Library", "Photo folders")
+        self.assertEqual(11, footer.progress_bar.value())
+        presentation.set_origins("People")
+        self.assertEqual(22, footer.progress_bar.value())
+        jobs.finish(library)
+        jobs.finish(people)
+        presentation.refresh()
+        self.assertIn("Detecting faces", footer.status_label.toolTip())
+        presentation.shutdown()
+        footer.close()
+
+    def test_recovery_page_lists_recent_operations_and_opens_selected_restore(self):
+        from apps.pyqt_production.app import ProductionClusterApp
+
+        with TemporaryDirectory() as tmp:
+            settings_mod._RUNTIME_BASE_DIR = None
+            with patch.dict(os.environ, {"IMAGE_CLUSTERING_APP_DIR": tmp}, clear=False):
+                window = ProductionClusterApp(activate_runtime_root("ProductionRecentRecoveryTest"))
+                pane = window.library_pane
+                entries = [{
+                    "operation": "rename",
+                    "operation_id": "renamed-one",
+                    "changed_paths": [["photo.jpg", "renamed.jpg"]],
+                    "timestamp_utc": "2026-12-01T01:00:00",
+                }]
+                try:
+                    with patch.object(pane.gallery.action_service, "read_audit_entries", return_value=entries):
+                        window.source_pane.set_active_roots(())
+                        window._workspace_sections["tools"] = "recovery"
+                        window.set_active_workspace("tools")
+                        self.assertIs(window.workspace_stack.currentWidget(), pane)
+                        self.assertEqual("tools", window._preferred_workspace())
+                        self.assertEqual("recovery", window.settings_store.value("workspace/tools_section"))
+                        self._wait_for(lambda: pane.recent_recovery_list.count() == 1)
+                    pane.recent_recovery_list.setCurrentRow(0)
+                    with patch.object(window, "open_settings_dialog") as open_settings:
+                        pane.review_restore_button.click()
+                        open_settings.assert_called_once_with("Safety & Recovery", operation_id="renamed-one")
+                finally:
+                    window.close()
+
     def test_startup_readiness_gate_controls_model_bound_actions(self):
         from apps.pyqt_production.app import ProductionClusterApp
+        from PyQt6.QtGui import QColor
+        from ui.theme import COLORS
 
         with TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"IMAGE_CLUSTERING_APP_DIR": tmp}, clear=False):
@@ -1142,6 +1304,8 @@ class ProductionSupportTests(unittest.TestCase):
                 layout = activate_runtime_root("ProductionStartupReadinessGateTest")
                 window = ProductionClusterApp(layout)
                 unavailable = SimpleNamespace(
+                    execution_policy=SimpleNamespace(cuda_required_unavailable=False),
+                    clustering_models=("siglip",),
                     clustering_ready=False,
                     clustering_message="Install the selected clustering model.",
                     face_ready=False,
@@ -1149,23 +1313,252 @@ class ProductionSupportTests(unittest.TestCase):
                 )
                 window._startup_readiness_report = unavailable
                 window._startup_readiness_error = ""
+                window.source_pane.set_active_roots([tmp])
+                window.set_active_workspace("clustering")
+                window.show()
                 window._apply_startup_workflow_gate()
 
                 self.assertFalse(window.source_pane.basic_run_button.isEnabled())
                 self.assertFalse(window.clustering_pane.cluster_button.isEnabled())
                 self.assertIn("Install the selected clustering model", window.clustering_pane.cluster_button.toolTip())
+                self.assertTrue(window.workflow_notice.isVisible())
+                self.assertIn("Install the selected clustering model", window.workflow_notice_label.text())
+                notice = window.workflow_notice_label
+                self.assertTrue(notice.font().bold())
+                self.assertEqual(QColor(COLORS["danger_text"]).name(), notice.palette().color(notice.foregroundRole()).name())
+                self.assertIn("Organize: Install", window.runtime_badge.toolTip())
+                self.assertTrue(window.use_existing_siglip_button.isVisible())
+                self.assertTrue(window.download_siglip_button.isVisible())
+                self.assertTrue(window.workflow_notice_button.isHidden())
+                with patch.object(window, "open_settings_dialog") as open_settings:
+                    window.use_existing_siglip_button.click()
+                    open_settings.assert_called_once_with("Clustering Models", model_action="import_siglip")
+                with patch.object(window, "open_settings_dialog") as open_settings:
+                    window.download_siglip_button.click()
+                    open_settings.assert_called_once_with("Clustering Models", model_action="download_siglip")
+                window._activate_people_task("all_faces")
+                self.assertFalse(window.workflow_notice.isVisible())
+                window._activate_people_task("find")
+                self.assertIn("Install FaceNet", window.workflow_notice_label.text())
+                self.assertTrue(notice.font().bold())
+                with patch.object(window, "open_settings_dialog") as open_settings:
+                    self.assertTrue(window.face_download_button.isVisible())
+                    self.assertTrue(window.face_files_button.isVisible())
+                    window.face_files_button.click()
+                    open_settings.assert_called_once_with("Face Models", model_action="choose_face_models")
+                unavailable.execution_policy.cuda_required_unavailable = True
+                window._apply_startup_workflow_gate()
+                with patch.object(window, "open_settings_dialog") as open_settings:
+                    window.workflow_notice_button.click()
+                    open_settings.assert_called_once_with("Performance")
+                window.set_active_workspace("library")
+                self.assertFalse(window.workflow_notice.isVisible())
+                window.set_active_workspace("clustering")
+                window._startup_readiness_report = None
+                window._apply_startup_workflow_gate()
+                self.assertIn("Checking the runtime", window.workflow_notice_label.text())
+                self.assertFalse(notice.font().bold())
+                self.assertTrue(window.workflow_notice_button.isHidden())
+                window._startup_readiness_error = "Fixture readiness check failed."
+                window._apply_startup_workflow_gate()
+                self.assertIn("Fixture readiness check failed", window.workflow_notice_label.text())
+                with patch.object(window, "_begin_startup_readiness_check") as retry:
+                    window.workflow_notice_button.click()
+                    retry.assert_called_once()
 
                 ready = SimpleNamespace(
+                    execution_policy=SimpleNamespace(cuda_required_unavailable=False),
+                    clustering_models=("siglip",),
                     clustering_ready=True,
                     clustering_message="CPU and clustering models are ready.",
                     face_ready=True,
                     face_message="Face pipeline ready.",
                 )
                 window._startup_readiness_report = ready
+                window._startup_readiness_error = ""
                 window._apply_startup_workflow_gate()
 
                 self.assertTrue(window.source_pane.basic_run_button.isEnabled())
                 self.assertTrue(window.clustering_pane.cluster_button.isEnabled())
+                self.assertFalse(window.workflow_notice.isVisible())
+                window._gallery_paths = [str(Path(tmp) / name) for name in ("one.png", "two.png")]
+                window._apply_startup_workflow_gate()
+                self.assertTrue(window.photo_gallery.organize_button.isEnabled())
+                window._active_cluster_scope_signature = window.source_pane.active_scope.signature
+                window.set_clustering_mode("basic")
+                window._on_clustering_started()
+                window._on_clustering_progress(90, "Finished siglip / semantic / hdbscan")
+                self.assertEqual("Building groups…", window.photo_gallery.grouping_detail.text())
+                self.assertIn("Finished siglip", window.job_manager.get(window._active_job_id).text)
+                window._on_clustering_completed({"clusters_by_key": {"siglip::semantic::hdbscan": {0: window._gallery_paths}}})
+                self.assertIn("1 group", window.photo_gallery.grouping_detail.toolTip())
+                window._on_clustering_completed({"clusters_by_key": {"siglip::semantic::hdbscan": {-1: window._gallery_paths}}})
+                self.assertEqual("No photo groups found.", window.photo_gallery.status_label.toolTip())
+                self.assertFalse(window.workflow_notice.isVisible())
+                window.set_clustering_mode("advanced")
+                self.assertIn("No groups found", window.photo_gallery.grouping_detail.toolTip())
+                self.assertFalse(window.workflow_notice.isVisible())
+                self.assertFalse(notice.font().bold())
+                self.assertTrue(window.workflow_notice_button.isHidden())
+                window.close()
+
+    def test_basic_grouping_preflights_only_the_selection_and_reports_only_its_outcome(self):
+        from app.services.discovery import ImageDiscoveryService
+        from apps.pyqt_production.app import ProductionClusterApp
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [str(root / f"{index}.png") for index in range(4)]
+            for path in paths:
+                Image.new("RGB", (8, 8)).save(path)
+            settings_mod._RUNTIME_BASE_DIR = None
+            with patch.dict(os.environ, {"IMAGE_CLUSTERING_APP_DIR": str(root / "runtime")}, clear=False):
+                window = ProductionClusterApp(activate_runtime_root("BasicGroupingTest"))
+                try:
+                    window.source_pane.set_active_roots((tmp,))
+                    self._wait_for(lambda: window._gallery_paths == paths)
+                    window.set_active_workspace("clustering")
+                    window._startup_readiness_report = SimpleNamespace(
+                        execution_policy=SimpleNamespace(cuda_required_unavailable=False),
+                        clustering_models=("siglip",), clustering_ready=False,
+                        clustering_message="Missing SigLIP.", face_ready=False,
+                        face_message="", grouping_fallback_model="fast_preview",
+                    )
+                    with patch.object(window, "_start_request_preflight") as preflight, patch.object(
+                        window, "_offline_model_downloads", return_value=False,
+                    ), patch.object(window, "_small_machine_enabled", return_value=False):
+                        window.run_gallery_organize()
+                        self.assertFalse(window.use_installed_grouping_model_button.isHidden())
+                        window.use_installed_grouping_model_button.click()
+                        self.assertEqual(["fast_preview"], preflight.call_args.args[0].embedding_models)
+                        self.assertEqual(paths, preflight.call_args.args[0].source_paths)
+                        window.run_gallery_organize()
+                        self.assertFalse(window.download_and_group_button.isHidden())
+                        window.download_and_group_button.click()
+                        self.assertTrue(preflight.call_args.kwargs["download_approved"])
+                        self.assertEqual(paths, preflight.call_args.args[0].source_paths)
+                    request = replace(
+                        window._build_request(), source_paths=paths[:3],
+                        automatic_grouping=True, outlier_policy="basic_similarity",
+                    )
+                    window._pending_model_download_run = (request, "gallery")
+                    with patch.object(window, "_start_request_preflight") as recheck, patch.object(
+                        window.model_asset_service, "build_download_plan", return_value=SimpleNamespace(requires_download=False),
+                    ), patch.object(window, "_begin_startup_readiness_check"):
+                        window._on_model_download_completed({"requested": ["siglip"], "downloaded": ["siglip"]})
+                    recheck.assert_called_once_with(request, resources_confirmed=True)
+                    Path(paths[2]).unlink()
+                    with patch.object(ImageDiscoveryService, "discover_roots_result", side_effect=AssertionError("unexpected folder walk")), patch.object(
+                        window, "_confirm_remaining_grouping_photos", return_value=True,
+                    ) as confirm, patch.object(
+                        window, "_confirm_large_folder_if_needed", return_value=True,
+                    ), patch.object(window, "_prepare_request_model_downloads", side_effect=lambda prepared: prepared), patch.object(
+                        window, "_start_request_with_assets", return_value=True,
+                    ) as start:
+                        window._start_request_preflight(request)
+                        self._wait_for(lambda: start.called)
+                    self.assertEqual((paths[2],), confirm.call_args.args[0].unavailable_paths)
+                    self.assertEqual(paths[:2], start.call_args.args[0].source_paths)
+
+                    window._active_grouping_target = tuple(paths[:2])
+                    window._active_cluster_scope_signature = window.source_pane.active_scope.signature
+                    window._on_clustering_started()
+                    job_id = window._active_job_id
+                    window._on_clustering_completed({
+                        "clusters_by_key": {"fixture::semantic::cosine-kmeans": {-1: paths[:1]}},
+                        "metrics": {"skipped_decode": 1},
+                    })
+                    summary = window.photo_gallery.grouping_detail.toolTip()
+                    self.assertIn("No groups found", window.photo_gallery.grouping_detail.text())
+                    self.assertIn("2 submitted · No groups found · 1 ungrouped · 1 skipped", summary)
+                    self.assertIn("could not be decoded", summary)
+                    self.assertEqual(summary, window.job_manager.get(job_id).text)
+                    sections = window._gallery_sections_from_clusters()
+                    self.assertEqual([paths[:1]], [list(section.paths) for section in sections])
+                    window._return_to_folder_photo_gallery()
+                    self.assertEqual("", window.photo_gallery.grouping_detail.text())
+                finally:
+                    window.close()
+
+    def test_resource_preflight_warns_below_large_folder_count_and_decline_stops(self):
+        from apps.pyqt_production.app import ProductionClusterApp
+        from apps.pyqt_production.worker_protocol import ProductionClusterRequest
+
+        with TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"IMAGE_CLUSTERING_APP_DIR": tmp}, clear=False):
+                settings_mod._RUNTIME_BASE_DIR = None
+                layout = activate_runtime_root("ProductionResourcePreflightTest")
+                window = ProductionClusterApp(layout)
+                request = ProductionClusterRequest(
+                    directory=tmp,
+                    embedding_models=["fast_preview"],
+                    num_clusters=2,
+                    clustering_backends=["cosine-kmeans"],
+                    recursive=False,
+                    similarity_mode="semantic",
+                    outlier_policy="assign",
+                    use_onnx=False,
+                    reuse_result_cache=True,
+                    use_embedding_cache_lookup=True,
+                    source_paths=["a.jpg", "b.jpg", "c.jpg", "d.jpg"],
+                )
+                with patch.object(window, "_choose_large_run_mode", return_value="continue") as confirm:
+                    self.assertTrue(
+                        window._confirm_large_folder_if_needed(
+                            request,
+                            available_memory_bytes=512 * 1024**2,
+                            cache_free_bytes=8 * 1024**3,
+                            logical_cpu_count=8,
+                        )
+                    )
+                    confirm.assert_called_once()
+                    self.assertIn("4 photos", confirm.call_args.args[0])
+                    self.assertIn("Available memory 0.5 GiB", confirm.call_args.args[2])
+                    self.assertFalse(window._large_run_cpu_only_requested)
+
+                with patch.object(window, "_choose_large_run_mode", return_value="cpu"):
+                    self.assertTrue(
+                        window._confirm_large_folder_if_needed(
+                            request,
+                            available_memory_bytes=512 * 1024**2,
+                            cache_free_bytes=8 * 1024**3,
+                            logical_cpu_count=8,
+                        )
+                    )
+                    self.assertTrue(window._large_run_cpu_only_requested)
+                    cpu_request = window._request_for_confirmed_large_run(request)
+                    self.assertEqual("cpu", cpu_request.preferred_execution_mode)
+                    self.assertEqual("auto", request.preferred_execution_mode)
+
+                with patch.object(window, "_choose_large_run_mode", return_value="continue") as confirm:
+                    self.assertTrue(
+                        window._confirm_large_folder_if_needed(
+                            request,
+                            available_memory_bytes=8 * 1024**3,
+                            cache_free_bytes=8 * 1024**3,
+                            logical_cpu_count=8,
+                        )
+                    )
+                    confirm.assert_not_called()
+
+                with patch.object(window, "_choose_large_run_mode", return_value="subset"), patch.object(
+                    window, "_choose_grouping_subset"
+                ) as choose_subset:
+                    self.assertFalse(window._confirm_large_folder_if_needed(request, available_memory_bytes=512 * 1024**2))
+                    APP.processEvents()
+                    choose_subset.assert_called_once()
+
+                with patch.object(window, "_choose_large_run_mode", return_value="cancel") as confirm:
+                    self.assertFalse(
+                        window._confirm_large_folder_if_needed(
+                            request,
+                            available_memory_bytes=512 * 1024**2,
+                            cache_free_bytes=8 * 1024**3,
+                            logical_cpu_count=8,
+                        )
+                    )
+                    confirm.assert_called_once()
+                    self.assertFalse(window._large_run_cpu_only_requested)
                 window.close()
 
     def test_startup_readiness_replacement_discards_late_result_and_cancel_is_explicit(self):
@@ -1434,7 +1827,7 @@ class ProductionSupportTests(unittest.TestCase):
                         dialog.close()
                     window.close()
 
-    def test_production_face_results_open_in_top_level_gallery_route(self):
+    def test_production_face_results_open_in_shared_viewer_without_leaving_people(self):
         from apps.pyqt_production.app import ProductionClusterApp
 
         with TemporaryDirectory() as tmp:
@@ -1449,17 +1842,28 @@ class ProductionSupportTests(unittest.TestCase):
                 image_a = str(Path(tmp) / "a.jpg")
                 image_b = str(Path(tmp) / "b.jpg")
                 window.faces_pane.context_for_path = lambda path: {"origin": "faces", "path": path}
+                opened: list[tuple[list[str], object]] = []
+                window.photo_gallery.open_photos = lambda paths, context_provider, **_kwargs: opened.append(
+                    (list(paths), context_provider)
+                )
+                original_people_section = window._workspace_sections["people"]
 
                 window._open_face_results_in_main_gallery([image_a, image_b])
-                self._wait_for(lambda: window._photo_set_route is not None, timeout_s=2.0)
+                window._open_named_photos_in_gallery([image_a], "Milly")
+                window._open_tagged_photos_in_gallery([image_a], "Family")
+                window._open_library_photos_in_gallery([image_a], "Timeline")
 
-                self.assertEqual("clustering", window._active_workspace)
-                self.assertIs(window.clustering_gallery_stack.currentWidget(), window.photo_gallery)
-                self.assertEqual([image_a, image_b], list(window.photo_gallery._model.all_paths()))
-                self.assertEqual("faces", window._photo_gallery_context_for_path(image_a)["origin"])
-                self.assertEqual("faces", window._photo_set_route.return_workspace)
-                self.assertFalse(window.photo_gallery.review_faces_button.isHidden())
-                self.assertFalse(window.photo_gallery.back_to_folder_button.isHidden())
+                self.assertEqual("faces", window._active_workspace)
+                self.assertEqual(original_people_section, window._workspace_sections["people"])
+                self.assertIsNone(window._photo_set_route)
+                self.assertEqual(4, len(opened))
+                self.assertEqual([image_a, image_b], opened[0][0])
+                context = opened[0][1](image_a)
+                self.assertEqual("faces", context["origin"])
+                self.assertEqual(image_a, context["path"])
+                self.assertEqual("Milly", opened[1][1](image_a)["named_face"]["person_name"])
+                self.assertEqual("Family", opened[2][1](image_a)["tag_route"]["tag"])
+                self.assertEqual("Timeline", opened[3][1](image_a)["library_route"]["source"])
                 window.close()
 
     def test_production_migrates_saved_gallery_to_library_but_keeps_explicit_gallery_routes(self):
@@ -1993,6 +2397,46 @@ class ProductionSupportTests(unittest.TestCase):
                     except RuntimeError:
                         pass
 
+    def test_settings_shows_model_download_progress_independently_of_other_jobs(self):
+        from apps.pyqt_production.settings_dialog import ProductionSettingsDialog
+
+        with TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"IMAGE_CLUSTERING_APP_DIR": tmp}, clear=False):
+                settings_mod._RUNTIME_BASE_DIR = None
+                layout = activate_runtime_root("SettingsModelDownloadBarTest")
+                controller = ModelDownloadController(layout)
+                store = QSettings(str(Path(tmp) / "settings.ini"), QSettings.Format.IniFormat)
+                with patch.object(controller, "is_running", return_value=True):
+                    dialog = ProductionSettingsDialog(
+                        store,
+                        RuntimeCapabilityService(),
+                        runtime_layout=layout,
+                        support_metadata_provider=lambda: {},
+                        model_download_controller=controller,
+                        auto_refresh=False,
+                    )
+                try:
+                    row = dialog.model_download_progress_row
+                    bar = dialog.model_download_progress_bar
+                    dialog.show()
+                    APP.processEvents()
+                    self.assertTrue(bar.isVisible())
+                    self.assertEqual((0, 0), (bar.minimum(), bar.maximum()))
+
+                    controller.progress.emit(42, "Cached model")
+                    self.assertEqual(42, bar.value())
+                    self.assertEqual(100, bar.maximum())
+                    dialog._on_settings_job_progress(10, "Inventory refresh")
+                    self.assertEqual(42, bar.value())
+
+                    controller.progress.emit(-1, "Downloading next model")
+                    self.assertEqual((0, 0), (bar.minimum(), bar.maximum()))
+                    self.assertEqual("Downloading next model", bar.accessibleDescription())
+                    controller.running_changed.emit(False)
+                    self.assertTrue(row.isHidden())
+                finally:
+                    dialog.close()
+
     def test_model_download_failed_start_is_terminal_and_removes_request(self):
         from app.services.model_downloads import ModelDownloadItem
         from apps.pyqt_production.model_download_controller import ModelDownloadController
@@ -2416,6 +2860,11 @@ class ProductionSupportTests(unittest.TestCase):
         window.set_clustering_mode("advanced")
         APP.processEvents()
 
+        self.assertIs(window.clustering_gallery_stack.currentWidget(), window.photo_gallery)
+        key = "fixture::semantic::cosine-kmeans"
+        photo = str(Path(__file__).resolve().parents[1] / "apps/pyqt_production/assets/app_icon.png")
+        window.cluster_data = {key: {0: [photo]}}
+        window.update_gallery(key, 0)
         self.assertIs(window.clustering_gallery_stack.currentWidget(), window.gallery_pane)
         self.assertTrue(window.gallery_pane.selected_tags_button.isVisible())
         self.assertTrue(window.gallery_pane.actions_menu_button.isVisible())
@@ -2473,7 +2922,7 @@ class ProductionSupportTests(unittest.TestCase):
 
             self.assertFalse(hasattr(pane, "start_here_label"))
             self.assertTrue(pane.library_help_button.isVisible())
-            self.assertIn("explicitly registered roots", pane.library_help_button.toolTip())
+            self.assertIn("indexes dates and other metadata in the background", pane.library_help_button.toolTip())
             self.assertFalse(pane.status_label.isVisible())
             self.assertEqual(
                 pane._timeline_layout_for_width(pane._timeline_usable_width()),
@@ -2484,8 +2933,6 @@ class ProductionSupportTests(unittest.TestCase):
                 pane.add_current_root_button,
                 pane.add_root_button,
                 pane.remove_root_button,
-                pane.save_album_button,
-                pane.delete_album_button,
                 pane.timeline_reload_button,
                 pane.timeline_refresh_dates_button,
             ):
@@ -2572,20 +3019,18 @@ class ProductionSupportTests(unittest.TestCase):
                         "start": (0, 0, 1, 1),
                         "end": (0, 1, 1, 1),
                         "camera": (0, 2, 1, 1),
-                        "date_source": (0, 3, 1, 1),
-                        "grouping": (0, 4, 1, 1),
-                        "show": (0, 5, 1, 1),
-                        "advanced": (1, 0, 1, 6),
+                        "grouping": (0, 3, 1, 1),
+                        "show": (0, 4, 1, 1),
+                        "advanced": (1, 0, 1, 5),
                     }
                     if mode == "wide"
                     else {
                         "start": (0, 0, 1, 1),
                         "end": (0, 1, 1, 1),
-                        "camera": (0, 2, 1, 4),
-                        "date_source": (1, 0, 1, 3),
-                        "grouping": (1, 3, 1, 1),
-                        "show": (1, 4, 1, 2),
-                        "advanced": (2, 0, 1, 6),
+                        "camera": (0, 2, 1, 3),
+                        "grouping": (1, 0, 1, 2),
+                        "show": (1, 2, 1, 3),
+                        "advanced": (2, 0, 1, 5),
                     }
                 )
                 for key, position in expected_positions.items():
@@ -2595,13 +3040,12 @@ class ProductionSupportTests(unittest.TestCase):
                     self.assertEqual(primary_widths["start"], pane._timeline_cells["start"].width())
                     self.assertEqual(primary_widths["end"], pane._timeline_cells["end"].width())
                     self.assertGreater(pane._timeline_cells["camera"].width(), primary_widths["camera"])
-                    self.assertGreater(pane._timeline_cells["date_source"].width(), primary_widths["date_source"])
-                self.assertEqual(7, pane.timeline_form_layout.count())
+                self.assertEqual(6, pane.timeline_form_layout.count())
                 self.assertTrue(pane.timeline_advanced_body.isHidden())
-                self.assertEqual(3, pane.timeline_advanced_body.layout().count())
-                for key in ("start", "end", "camera", "date_source", "grouping", "show", "advanced"):
+                self.assertEqual(4, pane.timeline_advanced_body.layout().count())
+                for key in ("start", "end", "camera", "grouping", "show", "advanced"):
                     self.assertTrue(pane._timeline_cells[key].isVisible())
-                for key in ("patterns", "epoch", "refresh"):
+                for key in ("date_source", "patterns", "epoch", "refresh"):
                     self.assertFalse(pane._timeline_cells[key].isVisible())
 
             pane.timeline_scroll.setFixedWidth(max(1, two_row_width - 24))
@@ -2615,14 +3059,13 @@ class ProductionSupportTests(unittest.TestCase):
                     "start": (0, 0, 1, 1),
                     "end": (1, 0, 1, 1),
                     "camera": (2, 0, 1, 1),
-                    "date_source": (3, 0, 1, 1),
-                    "grouping": (4, 0, 1, 1),
-                    "show": (5, 0, 1, 1),
-                    "advanced": (6, 0, 1, 1),
+                    "grouping": (3, 0, 1, 1),
+                    "show": (4, 0, 1, 1),
+                    "advanced": (5, 0, 1, 1),
                 },
-                {key: cell_position(key) for key in ("start", "end", "camera", "date_source", "grouping", "show", "advanced")},
+                {key: cell_position(key) for key in ("start", "end", "camera", "grouping", "show", "advanced")},
             )
-            self.assertEqual(7, pane.timeline_form_layout.count())
+            self.assertEqual(6, pane.timeline_form_layout.count())
 
             self.assertEqual("2024-01-01", pane.timeline_start.text())
             self.assertEqual("2024-12-31", pane.timeline_end.text())
@@ -2648,18 +3091,18 @@ class ProductionSupportTests(unittest.TestCase):
             )
             pane.resize(1200, 900)
             pane.show()
-            pane.tabs.setCurrentIndex(pane.tabs.indexOf(pane.search_field.parentWidget()))
+            pane.tabs.setCurrentIndex(pane.tabs.indexOf(pane.search_page))
             APP.processEvents()
 
             self.assertFalse(pane.context_results_panel.isVisible())
             self.assertFalse(pane.open_context_button.isEnabled())
-            self.assertEqual(pane._TAB_HEIGHTS["Search"], pane.tabs.height())
+            self.assertEqual(0, pane.tabs.height())
 
             pane.context_results.addItem(QListWidgetItem("A generated context"))
             pane._set_context_results_panel_visible(True)
             APP.processEvents()
             self.assertTrue(pane.context_results_panel.isVisible())
-            self.assertEqual(pane._SEARCH_CONTEXT_TAB_HEIGHT, pane.tabs.height())
+            self.assertGreater(pane.search_toolbar.height(), 0)
             pane.context_results.setCurrentRow(0)
             self.assertTrue(pane.open_context_button.isEnabled())
 
@@ -2668,7 +3111,7 @@ class ProductionSupportTests(unittest.TestCase):
             APP.processEvents()
             self.assertFalse(pane.context_results_panel.isVisible())
             self.assertFalse(pane.open_context_button.isEnabled())
-            self.assertEqual(pane._TAB_HEIGHTS["Search"], pane.tabs.height())
+            self.assertEqual(0, pane.tabs.height())
             pane.close()
 
     def test_library_timeline_filename_patterns_are_visible_persisted_and_refreshable(self):
@@ -2739,7 +3182,7 @@ class ProductionSupportTests(unittest.TestCase):
             ]
             self.assertEqual(["timeline:year:2026", "timeline:year:2026:month:03", "timeline:year:2026:month:02", "timeline:year:2025"], headers)
 
-            pane.tabs.setCurrentIndex(pane.tabs.indexOf(pane.search_field.parentWidget()))
+            pane.tabs.setCurrentIndex(pane.tabs.indexOf(pane.search_page))
             APP.processEvents()
             self.assertIs(pane.gallery_stack.currentWidget(), pane.gallery)
             self.assertFalse(pane.load_more_button.isHidden())
@@ -2808,7 +3251,7 @@ class ProductionSupportTests(unittest.TestCase):
 
             pane.gallery.update_gallery = publish
             try:
-                pane.tabs.setCurrentIndex(pane.tabs.indexOf(pane.search_field.parentWidget()))
+                pane.tabs.setCurrentIndex(pane.tabs.indexOf(pane.search_page))
                 with patch.object(pane.catalog, "query_assets", side_effect=query):
                     pane.run_search()
                     self._wait_for(lambda: len(pane.gallery.images) == len(assets), timeout_s=5.0)
@@ -3195,6 +3638,34 @@ class ProductionSupportTests(unittest.TestCase):
         window.close()
         window.close()
 
+    def test_small_machine_forces_bounded_cpu_requests_and_pages_library(self):
+        from apps.pyqt_production.app import ProductionClusterApp, RUNTIME_LAYOUT
+
+        window = ProductionClusterApp(RUNTIME_LAYOUT, small_machine=True)
+        try:
+            request = window._build_request()
+            self.assertEqual("small_machine", request.performance_profile)
+            self.assertEqual("cpu", request.preferred_execution_mode)
+            self.assertEqual(["fast_preview"], request.embedding_models)
+            self.assertEqual(["cosine-kmeans"], request.clustering_backends)
+            self.assertTrue(request.use_onnx)
+            self.assertEqual(1, request.batch_size_cpu)
+            self.assertEqual(1, window.work_coordinator.cpu_capacity)
+            self.assertEqual(("scrfd_500m_kps", "mobilefacenet_arcface"), window._preferred_face_pipeline_request_ids("human"))
+            self.assertFalse(window._keep_worker_warm())
+
+            library = window.library_pane
+            library.set_surface_group("library", "all_photos")
+            paths = [f"/fixture/{index}.jpg" for index in range(library.PAGE_SIZE + 2)]
+            library.append_discovered_photos(tuple(paths))
+            self.assertEqual(paths[:library.PAGE_SIZE], library.gallery.images)
+            library.load_more_button.click()
+            self.assertEqual(paths[library.PAGE_SIZE:], library.gallery.images)
+            library.previous_page_button.click()
+            self.assertEqual(paths[:library.PAGE_SIZE], library.gallery.images)
+        finally:
+            window.close()
+
     def test_production_shell_request_enforces_curated_scope(self):
         from apps.pyqt_production.app import ProductionClusterApp, RUNTIME_LAYOUT
 
@@ -3464,6 +3935,10 @@ class ProductionSupportTests(unittest.TestCase):
         window.show()
         window.set_clustering_mode("advanced")
         APP.processEvents()
+        self.assertTrue(window.cluster_pane.isHidden() or not window.cluster_pane.isVisible())
+        window.cluster_data = {"fixture::semantic::cosine-kmeans": {0: [str(__file__)]}}
+        window._sync_advanced_organize_controls()
+        self.assertTrue(window.cluster_pane.isVisible())
 
         window.source_pane.hide_requested.emit()
         APP.processEvents()
@@ -3615,6 +4090,9 @@ class ProductionSupportTests(unittest.TestCase):
                 settings_mod._RUNTIME_BASE_DIR = None
                 layout = activate_runtime_root("ProductionTagsWorkspaceTest")
                 window = ProductionClusterApp(layout)
+                self.assertIn("local tag database", window.tags_pane.storage_note.text())
+                self.assertIn("EXIF metadata", window.tags_pane.storage_note.text())
+                self.assertIn("shared photo viewer", window.tags_pane.open_in_gallery_button.toolTip())
                 self._wait_for_storage_idle(window)
                 window.source_pane.selected_directory = ""
                 window._on_directory_changed("")
@@ -3702,6 +4180,7 @@ class ProductionSupportTests(unittest.TestCase):
                 window.source_pane.set_selected_directory(str(images_root))
                 window.image_tag_service.apply_tag_edit([str(path) for path in image_paths], add_tags=["selfie"], mirror_to_exif=False)
                 window.tags_pane.set_filter(["selfie"], "Any")
+                self._wait_for(lambda: window.library_pane._folder_status.get(str(images_root)) == "Ready")
                 window._startup_readiness_report = SimpleNamespace(
                     clustering_ready=True,
                     clustering_message="Clustering ready.",
@@ -3740,7 +4219,7 @@ class ProductionSupportTests(unittest.TestCase):
                     side_effect=lambda request: replace(request, allow_model_downloads=False),
                 ), patch.object(window.session_controller, "start", side_effect=_start):
                     try:
-                        window.run_clustering()
+                        window.run_clustering(tag_filtered=True)
                         self._wait_for(discovery_entered.is_set, timeout_s=5.0)
                         self.assertIsNotNone(window._preflight_thread)
                         self.assertFalse(window.footer_bar.clear_storage_button.isEnabled())

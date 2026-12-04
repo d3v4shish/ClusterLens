@@ -22,6 +22,8 @@ class JobState:
     origin: str = "Workspace"
     foreground: bool = True
     updated_at_s: float = 0.0
+    action_label: str = ""
+    action_fn: Callable[[], None] | None = None
 
     @property
     def cancellable(self) -> bool:
@@ -135,6 +137,14 @@ class JobManager(QObject):
         self._emit_safely("job_finished", job.job_id)
         self._prune_history()
 
+    def set_action(self, job_id: int, label: str = "", callback: Callable[[], None] | None = None) -> None:
+        """Attach a navigation or recovery action to this specific job."""
+        job = self.get(job_id)
+        if job is not None:
+            job.action_label = str(label or "")
+            job.action_fn = callback
+            self._emit_safely("job_updated", job_id)
+
     def cancel(self, job_id: int) -> None:
         job = self._jobs.get(int(job_id))
         if job is None or not job.cancellable:
@@ -162,7 +172,9 @@ class JobManager(QObject):
                 out.append(job)
         return out
 
-    def most_recent_active(self, *, foreground_only: bool = False) -> JobState | None:
+    def most_recent_active(
+        self, *, foreground_only: bool = False, origins: frozenset[str] | None = None
+    ) -> JobState | None:
         """Return the newest active job, independent of progress frequency.
 
         ``updated_at_s`` is deliberately excluded: otherwise two concurrent
@@ -173,7 +185,9 @@ class JobManager(QObject):
         active = [
             job
             for job in self._jobs.values()
-            if job.status in {"queued", "running", "cancelling"} and (not foreground_only or job.foreground)
+            if job.status in {"queued", "running", "cancelling"}
+            and (not foreground_only or job.foreground)
+            and (origins is None or job.origin in origins)
         ]
         return max(active, key=lambda job: (job.started_at_s, job.job_id), default=None)
 

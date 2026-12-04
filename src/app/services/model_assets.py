@@ -9,6 +9,7 @@ from pathlib import Path
 
 from infra.settings import AppSettings, get_settings
 from infra.cancel import raise_if_cancelled
+from infra.atomic_io import atomic_write_text
 
 
 BUNDLED_ONNX_INPUT_SIZES = {
@@ -21,6 +22,7 @@ BUNDLED_FALLBACK_ORDER = ("fast_preview", "resnet", "convnext")
 TEXT_MODEL_ORDER = ("clip", "openclip", "siglip")
 DEFAULT_CLUSTER_MEANING_MODEL = "clip"
 MODEL_MANIFEST_VERSION = "model-assets-v2"
+MODEL_DOWNLOAD_ESTIMATE_MIB = {"siglip": 780}
 
 MODEL_SOURCE_LABELS = {
     "fast_preview": "TorchVision MobileNetV3 weights",
@@ -67,6 +69,13 @@ HF_MODEL_REVISIONS = {
     "clip": "3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268",
     "openclip": "1a25a446712ba5ee05982a381eed697ef9b435cf",
     "siglip": "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed",
+}
+
+# SHA-256 of the pinned SigLIP weight blob used by the local import workflow.
+HF_MODEL_FILE_SHA256 = {
+    "siglip": {
+        "model.safetensors": "2c63cb7d1f2e95ba501893cbb8faeb4ea9a3af295498d35097126228659c2af8",
+    },
 }
 
 MODEL_LICENSES = {
@@ -439,6 +448,181 @@ class ModelAssetService:
                 continue
             return f"torch:{path.name}:{int(stat.st_size)}:{int(stat.st_mtime_ns)}"
         return ""
+
+    def import_local_huggingface_cache(
+        self,
+        source_path: str | Path,
+        model_name: str = "siglip",
+        *,
+        progress_callback=None,
+        cancel_check=None,
+    ) -> str:
+        """Serialize a local model import against downloads in this cache."""
+        from app.services.model_downloads import SharedDownloadLease
+
+        lease = SharedDownloadLease(
+            Path(self.settings.cache_dir) / "model_download_locks",
+            _normalize_model_name(model_name),
+            wait_message="Waiting for an active SigLIP download or import to finish...",
+        )
+        lease.acquire(progress_callback=progress_callback, cancel_check=cancel_check)
+        try:
+            return self._import_local_huggingface_cache_under_lease(
+                source_path,
+                model_name,
+                progress_callback=progress_callback,
+                cancel_check=cancel_check,
+            )
+        finally:
+            lease.release()
+
+    def _import_local_huggingface_cache_under_lease(
+        self,
+        source_path: str | Path,
+        model_name: str = "siglip",
+        *,
+        progress_callback=None,
+        cancel_check=None,
+    ) -> str:
+        """Import one pinned local Hugging Face snapshot into managed cache.
+
+        The source can be the hub root, SigLIP repository folder, or exact
+        pinned snapshot. Symlinks must resolve within the selected repository.
+        Copying occurs into a private snapshot directory; the managed revision
+        pointer is atomically published only after file and checksum checks.
+        No source file is modified and no network access occurs.
+        """
+        normalized = _normalize_model_name(model_name)
+        if normalized != "siglip":
+            raise ValueError("Local cache import is currently supported only for SigLIP.")
+        revision = HF_MODEL_REVISIONS[normalized]
+        selected = Path(source_path).expanduser().resolve(strict=True)
+        repo_name = f"models--{HF_MODEL_REPOSITORIES[normalized].replace('/', '--')}"
+        if selected.name == repo_name:
+            source_repo = selected
+            snapshot = source_repo / "snapshots" / revision
+        elif selected.name == "snapshots":
+            source_repo = selected.parent
+            snapshot = selected / revision
+        elif selected.name == revision and selected.parent.name == "snapshots":
+            snapshot = selected
+            source_repo = selected.parent.parent
+        elif (selected / repo_name).is_dir():
+            source_repo = (selected / repo_name).resolve(strict=True)
+            snapshot = source_repo / "snapshots" / revision
+        else:
+            raise ValueError(
+                "Choose the Hugging Face hub folder, the SigLIP model folder, or its exact pinned snapshot folder."
+            )
+        source_repo = source_repo.resolve(strict=True)
+        snapshot = snapshot.resolve(strict=True)
+        if not snapshot.is_dir() or snapshot.name != revision:
+            raise ValueError(f"The selected cache does not contain pinned SigLIP revision {revision}.")
+        try:
+            snapshot.relative_to(source_repo)
+        except ValueError as exc:
+            raise ValueError("The selected snapshot resolves outside its Hugging Face model folder.") from exc
+
+        required_groups = HF_CACHE_REQUIRED_FILES[normalized] + HF_CACHE_TEXT_REQUIRED_FILES[normalized]
+        selected_files: list[tuple[str, Path]] = []
+        for group in required_groups:
+            candidate = next((snapshot / name for name in group if _cache_file_present(snapshot / name)), None)
+            if candidate is None:
+                raise ValueError(f"Pinned SigLIP snapshot is missing a required file: {' or '.join(group)}.")
+            resolved = candidate.resolve(strict=True)
+            try:
+                resolved.relative_to(source_repo)
+            except ValueError as exc:
+                raise ValueError(f"Cached file {candidate.name} resolves outside the selected model folder.") from exc
+            selected_files.append((candidate.name, resolved))
+
+        # Retain optional small processor/tokenizer metadata when present; the
+        # model loader can use these without later probing other cache entries.
+        optional_names = (
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "processor_config.json",
+            "image_processor_config.json",
+            "vocab.json",
+            "vocab.txt",
+            "merges.txt",
+        )
+        known_names = {name for name, _path in selected_files}
+        for name in optional_names:
+            candidate = snapshot / name
+            if name in known_names or not _cache_file_present(candidate):
+                continue
+            resolved = candidate.resolve(strict=True)
+            try:
+                resolved.relative_to(source_repo)
+            except ValueError as exc:
+                raise ValueError(f"Cached file {candidate.name} resolves outside the selected model folder.") from exc
+            selected_files.append((candidate.name, resolved))
+            known_names.add(candidate.name)
+
+        expected_hash = HF_MODEL_FILE_SHA256[normalized]["model.safetensors"]
+        weight = next(path for name, path in selected_files if name == "model.safetensors")
+        if progress_callback:
+            progress_callback(-1, "Verifying the pinned SigLIP weight checksum before import…")
+        if sha256_file(weight).lower() != expected_hash:
+            raise ValueError("Pinned SigLIP model.safetensors checksum does not match the verified revision.")
+        raise_if_cancelled(cancel_check)
+
+        hub_root = Path(self.settings.cache_dir) / "huggingface" / "hub"
+        target_repo = hub_root / repo_name
+        snapshots_dir = target_repo / "snapshots"
+        fingerprint = hashlib.sha256(
+            "\n".join(f"{name}:{path.stat().st_size}" for name, path in sorted(selected_files)).encode("utf-8")
+        ).hexdigest()[:16]
+        published_name = f"clusterlens-import-{revision}-{expected_hash[:12]}-{fingerprint}"
+        published = snapshots_dir / published_name
+        if published.is_dir() and _hf_cache_snapshot_complete(published, required_groups):
+            atomic_write_text(target_repo / "refs" / "main", published_name)
+            return str(published)
+        if published.exists():
+            # Never replace a possibly active snapshot in place. A unique
+            # publication preserves old readers until refs/main switches.
+            published_name = f"{published_name}-{os.urandom(4).hex()}"
+            published = snapshots_dir / published_name
+
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
+        stage = snapshots_dir / f".clusterlens-import-{os.urandom(8).hex()}.tmp"
+        stage.mkdir()
+        total_bytes = sum(path.stat().st_size for _name, path in selected_files)
+        copied_bytes = 0
+        try:
+            for index, (name, source) in enumerate(selected_files, start=1):
+                target = stage / name
+                digest = hashlib.sha256() if name == "model.safetensors" else None
+                with source.open("rb") as reader, target.open("xb") as writer:
+                    while True:
+                        raise_if_cancelled(cancel_check)
+                        chunk = reader.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        writer.write(chunk)
+                        if digest is not None:
+                            digest.update(chunk)
+                        copied_bytes += len(chunk)
+                        if progress_callback:
+                            progress_callback(
+                                int(copied_bytes * 100 / max(1, total_bytes)),
+                                f"Importing pinned SigLIP files ({index}/{len(selected_files)})",
+                            )
+                if digest is not None and digest.hexdigest().lower() != expected_hash:
+                    raise ValueError("Copied SigLIP model checksum changed during import; staged files were discarded.")
+            raise_if_cancelled(cancel_check)
+            if not _hf_cache_snapshot_complete(stage, required_groups):
+                raise ValueError("Imported SigLIP files failed the local cache completeness check.")
+            stage.replace(published)
+            atomic_write_text(target_repo / "refs" / "main", published_name)
+        except BaseException:
+            _remove_tree_cancellable(stage, cancel_check=None)
+            raise
+        if progress_callback:
+            progress_callback(100, "Pinned SigLIP snapshot imported and verified")
+        return str(published)
 
     def delete_cached_model(
         self,

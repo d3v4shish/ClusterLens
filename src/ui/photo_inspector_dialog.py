@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QEvent, QItemSelectionModel, QRect, QSize, Qt, pyqtSlot
+from PyQt6.QtCore import QEvent, QItemSelectionModel, QRect, QSize, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QIcon, QImage, QImageReader, QKeyEvent, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import QAbstractItemView, QComboBox, QDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget
 
@@ -40,6 +40,8 @@ class EditableFaceDraft:
 
 
 class PhotoInspectorDialog(QDialog):
+    metadata_changed = pyqtSignal(list)
+
     def __init__(
         self,
         image_path: str | None = None,
@@ -61,6 +63,7 @@ class PhotoInspectorDialog(QDialog):
         rename_current_callback: Callable[[str], None] | None = None,
         job_manager: JobManager | None = None,
         work_coordinator: WorkCoordinator | None = None,
+        source_pixel_limit: int | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -76,6 +79,7 @@ class PhotoInspectorDialog(QDialog):
         self.rename_current_callback = rename_current_callback
         self.job_manager = job_manager
         self.work_coordinator = work_coordinator
+        self._source_pixel_limit = source_pixel_limit
         self._coordinated_job_ids: dict[AsyncJob, int] = {}
         # Keep the Faces surface visible in every inspector route.  A missing
         # service explains its readiness state instead of making face regions
@@ -187,7 +191,7 @@ class PhotoInspectorDialog(QDialog):
         self.full_screen_button.setToolTip("Toggle full-screen viewer (F11)")
         self.face_regions_button.setToolTip("Show or hide detected and saved face-region boxes on this photo.")
         self.capture_time_button.setToolTip(
-            "Enter a capture date and time for this photo, then Save sidecar. "
+            "Enter a capture date and time, then choose Save edits beside photo. "
             "Timeline treats a valid saved value as your explicit correction after Refresh dates."
         )
         apply_icon(self.face_regions_button, "faces")
@@ -282,6 +286,15 @@ class PhotoInspectorDialog(QDialog):
         self.face_editor_summary_label.setProperty("role", "helper")
         self.face_editor_summary_label.setWordWrap(True)
         face_editor_layout.addWidget(self.face_editor_summary_label)
+        local_names = getattr(face_service, "store_names_locally", True)
+        self.face_storage_note = QLabel(
+            "Names and face boxes are saved in your People library. To export names, use Write names to photos in People."
+            if local_names else "Saving a name updates the face library and supported photo metadata."
+        )
+        self.face_storage_note.setProperty("role", "helper")
+        self.face_storage_note.setWordWrap(True)
+        self.face_storage_note.setToolTip(self.face_storage_note.text())
+        face_editor_layout.addWidget(self.face_storage_note)
 
         self.face_actions = QWidget(self.face_editor_panel)
         face_action_grid = ResponsiveFlowLayout(self.face_actions, spacing=6)
@@ -295,7 +308,7 @@ class PhotoInspectorDialog(QDialog):
         self.face_remove_all_button = QPushButton("Remove All")
         self.face_auto_clean_button = QPushButton("Auto-Clean This Image")
         self.face_reset_button = QPushButton("Reset")
-        self.face_save_button = QPushButton("Save Face Edits")
+        self.face_save_button = QPushButton("Save face boxes in People")
         self.face_remove_button.setToolTip("Remove only the selected staged face regions.")
         self.face_duplicate_button.setToolTip("Duplicate one selected region so two nearby faces can be mapped separately.")
         self.face_split_button.setToolTip("Split one selected region into two staged face boxes.")
@@ -362,13 +375,13 @@ class PhotoInspectorDialog(QDialog):
         face_name_row.addWidget(self.face_name_input, stretch=1)
         face_name_layout.addLayout(face_name_row)
 
-        self.face_name_selected_button = QPushButton("Apply Name", self.face_name_group)
+        self.face_name_selected_button = QPushButton("Save name in People" if local_names else "Save name and metadata", self.face_name_group)
         self.face_rename_selected_button = QPushButton("Rename", self.face_name_group)
         self.face_unlabel_selected_button = QPushButton("Unlabel", self.face_name_group)
         self.face_name_selected_button.setAccessibleName("Name selected face regions")
         self.face_rename_selected_button.setAccessibleName("Rename selected face regions")
         self.face_unlabel_selected_button.setAccessibleName("Unlabel selected face regions")
-        self.face_name_selected_button.setToolTip("Write the entered name to every selected saved face region and its XMP/EXIF metadata.")
+        self.face_name_selected_button.setToolTip(self.face_storage_note.text())
         self.face_rename_selected_button.setToolTip("Choose a current name from the selected regions, then rename only those regions.")
         self.face_unlabel_selected_button.setToolTip("Choose a current name from the selected regions, then remove it only from those regions.")
         self.face_name_actions = QWidget(self.face_name_group)
@@ -420,10 +433,19 @@ class PhotoInspectorDialog(QDialog):
 
         self.metadata_editor_group = QGroupBox("Edit photo metadata", self.details_panel)
         self.metadata_editor_group.setToolTip(
-            "Save keeps these curated values in a reversible ClusterLens sidecar. "
-            "Embed into original is a separate, journaled action for supported JPEG and TIFF files."
+            "Save edits beside photo creates a reversible sidecar. "
+            "Write to original updates supported JPEG and TIFF files after confirmation."
         )
-        metadata_form = QFormLayout(self.metadata_editor_group)
+        self.metadata_storage_note = QLabel(
+            "Save edits beside photo writes a .clusterlens.json sidecar. Write to original changes the photo file."
+        )
+        self.metadata_storage_note.setProperty("role", "helper")
+        self.metadata_storage_note.setWordWrap(True)
+        metadata_outer_layout = QVBoxLayout(self.metadata_editor_group)
+        metadata_outer_layout.setContentsMargins(8, 6, 8, 8)
+        metadata_outer_layout.setSpacing(6)
+        metadata_outer_layout.addWidget(self.metadata_storage_note)
+        metadata_form = QFormLayout()
         metadata_form.setContentsMargins(8, 6, 8, 8)
         metadata_form.setSpacing(6)
         self.metadata_title_input = QLineEdit(self.metadata_editor_group)
@@ -482,13 +504,13 @@ class PhotoInspectorDialog(QDialog):
         metadata_form.addRow("Advanced", self.metadata_custom_input)
         self.metadata_actions = QWidget(self.metadata_editor_group)
         metadata_actions = ResponsiveFlowLayout(self.metadata_actions, spacing=6)
-        self.metadata_save_button = QPushButton("Save sidecar", self.metadata_editor_group)
+        self.metadata_save_button = QPushButton("Save edits beside photo", self.metadata_editor_group)
         self.metadata_discard_button = QPushButton("Discard changes", self.metadata_editor_group)
-        self.metadata_embed_button = QPushButton("Embed into original", self.metadata_editor_group)
+        self.metadata_embed_button = QPushButton("Write to original…", self.metadata_editor_group)
         self.rename_file_button = QPushButton("Rename file…", self.metadata_editor_group)
         self.metadata_help_button = HelpIconButton(
-            "Save sidecar is reversible and leaves the source photo untouched. "
-            "Embed into original writes only supported textual fields to JPEG/TIFF after confirmation. "
+            "Edits saved beside the photo can be reversed. "
+            "Write to original updates supported JPEG/TIFF fields after confirmation. "
             "Raw maker-note EXIF values remain read-only for safety.",
             self.metadata_editor_group,
             help_key="photo_metadata",
@@ -506,6 +528,7 @@ class PhotoInspectorDialog(QDialog):
         metadata_actions.addWidget(self.rename_file_button)
         metadata_actions.addWidget(self.metadata_help_button)
         metadata_form.addRow(self.metadata_actions)
+        metadata_outer_layout.addLayout(metadata_form)
         details_layout.addWidget(self.metadata_editor_group)
 
         self.info_text = QTextBrowser()
@@ -595,7 +618,7 @@ class PhotoInspectorDialog(QDialog):
         exif_search_row.addWidget(self.exif_find_button)
         exif_layout.addLayout(exif_search_row)
         exif_layout.addWidget(self.info_text, stretch=1)
-        self.inspector_tabs.addTab(self.exif_page, "EXIF")
+        self.inspector_tabs.addTab(self.exif_page, "Details")
         details_layout.addWidget(self.inspector_tabs, stretch=1)
         inspector_focus_order = (
             self.inspector_tabs.tabBar(),
@@ -988,17 +1011,14 @@ class PhotoInspectorDialog(QDialog):
             raise_if_cancelled(cancel_check)
             return self.photo_edit_service.save_draft(path, draft)
 
+        def _saved(sidecar) -> None:
+            self._set_state_text(f"Saved reversible metadata sidecar · {Path(str(sidecar)).name}")
+            self.metadata_changed.emit([path])
+
         self._start_metadata_edit_job(
             "Saving photo metadata sidecar",
             _run,
-            lambda sidecar: self._set_state_text(
-                f"Saved reversible metadata sidecar: {Path(str(sidecar)).name}"
-                + (
-                    ". Refresh Timeline dates to use this capture-time correction."
-                    if draft.captured_at
-                    else ""
-                )
-            ),
+            _saved,
         )
 
     def _focus_capture_time_editor(self) -> None:
@@ -1011,7 +1031,7 @@ class PhotoInspectorDialog(QDialog):
         self.metadata_captured_at_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self.metadata_captured_at_input.selectAll()
         self._set_state_text(
-            "Enter YYYY-MM-DD HH:MM:SS, then choose Save sidecar. "
+            "Enter YYYY-MM-DD HH:MM:SS, then choose Save edits beside photo. "
             "In Timeline, Refresh dates applies a valid 1991–current-year value."
         )
 
@@ -1030,12 +1050,16 @@ class PhotoInspectorDialog(QDialog):
         def _run(progress, cancel_check):
             return self.photo_edit_service.embed_draft(path, draft, progress_callback=progress, cancel_check=cancel_check)
 
+        def _saved(result) -> None:
+            affected = list(getattr(result, "affected_paths", []) or [])
+            self._set_state_text(f"Embedded metadata for {len(affected)} photo(s).")
+            if affected:
+                self.metadata_changed.emit(affected)
+
         self._start_metadata_edit_job(
             "Embedding photo metadata",
             _run,
-            lambda result: self._set_state_text(
-                f"Embedded metadata for {len(getattr(result, 'affected_paths', []) or [])} photo(s)."
-            ),
+            _saved,
         )
 
     def _rename_current_file(self) -> None:
@@ -1075,12 +1099,19 @@ class PhotoInspectorDialog(QDialog):
             data_home_read=True,
         )
 
+    def _check_preview_size(self, reader: QImageReader) -> None:
+        if self._source_pixel_limit is not None:
+            size = reader.size()
+            if size.isValid() and size.width() * size.height() > self._source_pixel_limit:
+                raise ValueError("Photo exceeds the Small machine decode limit")
+
     def _load_preview(self, image_path: str, *, request_id: int, full_res: bool) -> None:
         target_size = self.preview_view.viewport().size()
 
         def _run(_progress, cancel_check):
             raise_if_cancelled(cancel_check)
             reader = QImageReader(image_path)
+            self._check_preview_size(reader)
             reader.setAutoTransform(True)
             if not full_res and target_size.width() > 0 and target_size.height() > 0:
                 # Preserve aspect ratio: QImageReader.setScaledSize() scales to the exact size provided.
@@ -1920,6 +1951,7 @@ class PhotoInspectorDialog(QDialog):
         def _run(progress, cancel_check):
             progress(-1, "Loading face-region previews…")
             reader = QImageReader(image_path)
+            self._check_preview_size(reader)
             reader.setAutoTransform(True)
             image = reader.read()
             if image.isNull():

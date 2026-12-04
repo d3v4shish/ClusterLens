@@ -64,6 +64,7 @@ from app.services.face_search import (
     BUILTIN_HUMAN_EMBEDDER_ID,
     DEFAULT_FACE_MAX_DETECTIONS,
     DEFAULT_FACE_SCORE_THRESHOLD,
+    SMALL_MACHINE_FACE_REVIEW_MAX_FACES,
     FaceAlbumGroupPage,
     FaceAlbumGroupSummary,
     FaceAlbumInitialPage,
@@ -645,6 +646,16 @@ class FaceTileRequestQueue:
 def _load_face_tile_qimage(request: FaceTileLoadRequest) -> QImage:
     requested_width = max(24, int(request.requested_size[0]))
     requested_height = max(24, int(request.requested_size[1]))
+    if request.bbox == (0, 0, 0, 0):
+        reader = QImageReader(str(request.image_path))
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.isValid():
+            reader.setScaledSize(size.scaled(requested_width, requested_height, Qt.AspectRatioMode.KeepAspectRatio))
+        photo = reader.read()
+        if photo.isNull():
+            raise ValueError(f"failed to decode image: {request.image_path}")
+        return photo.scaled(requested_width, requested_height, Qt.AspectRatioMode.KeepAspectRatio)
     x1, y1, x2, y2 = [int(value) for value in request.bbox]
     left = min(x1, x2)
     top = min(y1, y2)
@@ -1485,6 +1496,7 @@ class SearchPane(QWidget):
     recent_folders_clear_requested = pyqtSignal()
     face_labels_changed = pyqtSignal()
     face_index_batch_committed = pyqtSignal(object)
+    manage_person_requested = pyqtSignal(str)
 
     def __init__(
         self,
@@ -1633,6 +1645,9 @@ class SearchPane(QWidget):
         self._mode_required_buttons: list[QPushButton] = []
         self._startup_face_ready: bool | None = None
         self._startup_face_message = ""
+        self._pending_face_scan: dict[str, object] | None = None
+        self._pending_face_scan_waiting_for_settings_result = False
+        self._people_workspace_active = False
         self._temp_query_files: dict[int, str] = {}
         self._auto_reindexed: set[tuple[str, str]] = set()
         self._last_results = []
@@ -1725,6 +1740,32 @@ class SearchPane(QWidget):
         self._face_detected_arrangement_request_id = 0
         self._face_detected_arrangement_active = False
         self._face_detected_arrangement_group_count = 0
+        self._guided_face_review_active = False
+        self._guided_face_review_start_pending = False
+        self._guided_face_review_scope: tuple[object, ...] = ()
+        self._guided_face_review_queue: list[tuple[tuple[str, int], ...]] = []
+        self._guided_face_review_after_ref: tuple[str, int] | None = None
+        self._guided_face_review_has_more = False
+        self._guided_face_review_unlabelled_refs: set[tuple[str, int]] = set()
+        self._guided_face_review_position = 0
+        self._guided_face_review_skipped: set[tuple[tuple[str, int], ...]] = set()
+        self._guided_face_review_last_named_position: int | None = None
+        self._guided_face_review_last_named_name = ""
+        self._guided_face_review_last_named_refs: tuple[tuple[str, int], ...] = ()
+        self._guided_face_review_last_group_refs: tuple[tuple[str, int], ...] = ()
+        self._guided_face_review_undo_token = ""
+        self._guided_face_review_undo_pending = False
+        self._guided_face_review_undo_context: tuple[object, ...] | None = None
+        self._guided_face_library_tab_index: int | None = None
+        self._guided_review_results_tab_index: int | None = None
+        self._guided_face_label_filter_index: int | None = None
+        self._guided_face_review_job = None
+        self._guided_sidebar_was_visible = True
+        self._guided_splitter_sizes: list[int] = []
+        self._guided_face_review_ui_active = False
+        self._guided_nested_tabbar_was_visible = True
+        self._guided_nested_tab_visibility: tuple[bool, ...] = ()
+        self._guided_label_filter_was_visible = True
         self._face_result_groups: list[FaceResultGroup] = []
         self._face_result_source_groups: list[FaceResultGroup] = []
         self._face_result_group_by_id: dict[str, FaceResultGroup] = {}
@@ -2017,6 +2058,71 @@ class SearchPane(QWidget):
         )
         detected_actions.addWidget(self.face_detected_arrange_button)
         detected_actions.addWidget(self.face_detected_name_button)
+        self.people_next_name = QPushButton("Name and next…")
+        self.people_next_name.clicked.connect(self._name_and_advance)
+        self.people_skip_face = QPushButton("Skip")
+        self.people_skip_face.clicked.connect(self._skip_review_face)
+        self.people_undo_name = QPushButton("Undo last naming batch")
+        self.people_undo_name.clicked.connect(self._undo_local_names)
+        self._people_next_face_ref = None
+        for button in (self.people_next_name, self.people_skip_face, self.people_undo_name):
+            button.hide()
+            detected_actions.addWidget(button)
+        self.guided_review_panel = QWidget(self.face_detected_faces_panel)
+        guided_layout = QVBoxLayout(self.guided_review_panel)
+        guided_layout.setContentsMargins(0, 4, 0, 4)
+        guided_layout.setSpacing(6)
+        self.guided_review_summary = QLabel("Review saved, unnamed faces in the active folder.")
+        self.guided_review_summary.setAccessibleName("Guided face review progress")
+        self.guided_review_summary.setWordWrap(True)
+        guided_layout.addWidget(self.guided_review_summary)
+        guided_actions = ResponsiveFlowLayout(spacing=6)
+        self.guided_name_button = QPushButton("Name and next…")
+        self.guided_name_button.setProperty("kind", "primary")
+        self.guided_name_button.clicked.connect(self._name_guided_review_group)
+        self.guided_skip_button = QPushButton("Skip group")
+        self.guided_skip_button.clicked.connect(self._skip_guided_review_group)
+        self.guided_undo_button = QPushButton("Undo last name")
+        self.guided_undo_button.clicked.connect(self._undo_guided_review_name)
+        self.guided_manage_person_button = QPushButton("Manage saved person…")
+        self.guided_manage_person_button.clicked.connect(self._manage_guided_review_person)
+        self.guided_exit_button = QPushButton("Exit guided review")
+        self.guided_exit_button.clicked.connect(self._end_guided_face_review)
+        self.guided_options_button = QToolButton(self.guided_review_panel)
+        self.guided_options_button.setText("Options")
+        self.guided_options_button.setAccessibleName("Guided review options")
+        self.guided_options_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.guided_options_menu = QMenu(self.guided_options_button)
+        self._guided_options_actions = []
+        for label, button in (
+            ("Undo last guided name", self.guided_undo_button),
+            ("Manage saved person…", self.guided_manage_person_button),
+            ("Exit guided review", self.guided_exit_button),
+        ):
+            action = self.guided_options_menu.addAction(label)
+            action.triggered.connect(button.click)
+            self._guided_options_actions.append((action, button))
+            button.hide()
+        self.guided_options_button.setMenu(self.guided_options_menu)
+        for button in (self.guided_name_button, self.guided_skip_button, self.guided_options_button):
+            guided_actions.addWidget(button)
+        guided_layout.addLayout(guided_actions)
+        self.guided_review_panel.hide()
+        detected_layout.addWidget(self.guided_review_panel)
+        self.people_photo_preview_key = None
+        self.people_photo_preview = QLabel()
+        self.people_photo_preview.setAccessibleName("Original photo preview for the selected face")
+        self.people_photo_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.people_photo_preview.setFixedSize(180, 108)
+        self.people_photo_preview.hide()
+        self.people_view_original = QPushButton("Open original photo")
+        self.people_view_original.clicked.connect(self._open_selected_detected_face_in_inspector)
+        self.people_view_original.hide()
+        original_layout = QHBoxLayout()
+        original_layout.addWidget(self.people_photo_preview)
+        original_layout.addWidget(self.people_view_original)
+        original_layout.addStretch()
+        detected_layout.addLayout(original_layout)
         self.face_detected_ignore_button.setToolTip(
             "Hide selected saved faces from normal Faces, search, and clustering. This is reversible."
         )
@@ -2044,6 +2150,9 @@ class SearchPane(QWidget):
             action.setToolTip(button.toolTip())
             action.triggered.connect(button.click)
             self._detected_more_actions.append((action, button))
+            # These buttons back menu actions and have no place in the layout.
+            button.setParent(self.face_detected_faces_panel)
+            button.hide()
         self.face_detected_actions_menu_button.setMenu(self.face_detected_actions_menu)
         self.face_detected_actions_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         detected_actions.addWidget(self.face_detected_actions_menu_button)
@@ -2118,8 +2227,13 @@ class SearchPane(QWidget):
         self.face_detected_faces_stack.addWidget(self.face_detected_faces_list)
         self.face_detected_faces_stack.addWidget(self.face_detected_grouped_table)
         detected_layout.addWidget(self.face_detected_faces_stack, stretch=1)
-        self.face_results_panel = QWidget(self.face_review_results_tabs)
-        face_results_layout = QVBoxLayout(self.face_results_panel)
+        self.face_results_panel = QScrollArea(self.face_review_results_tabs)
+        self.face_results_panel.setFrameShape(QFrame.Shape.NoFrame)
+        self.face_results_panel.setWidgetResizable(True)
+        self.face_results_panel.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        face_results_content = QWidget()
+        self.face_results_panel.setWidget(face_results_content)
+        face_results_layout = QVBoxLayout(face_results_content)
         face_results_layout.setContentsMargins(0, 0, 0, 0)
         face_results_layout.setSpacing(8)
         self.face_results_summary = QLabel("Face Groups shows named photos, clustering, and search results.")
@@ -2346,6 +2460,7 @@ class SearchPane(QWidget):
         )
         face_results_layout.addWidget(self.face_result_view_tabs)
         face_results_body = QWidget(self.face_results_panel)
+        face_results_body.setMinimumHeight(138)
         face_results_body_layout = QHBoxLayout(face_results_body)
         face_results_body_layout.setContentsMargins(0, 0, 0, 0)
         face_results_body_layout.setSpacing(8)
@@ -2433,7 +2548,7 @@ class SearchPane(QWidget):
         face_results_body_layout.addWidget(self.face_results_list, stretch=1)
         face_results_layout.addWidget(face_results_body, stretch=1)
         self.face_result_view_tabs.currentChanged.connect(self._on_face_result_view_tab_changed)
-        self.face_results_cluster_summary = self._helper_label("Select a face cluster group to inspect members and quality.", tooltip=FACE_HELP["cluster_faces"])
+        self.face_results_cluster_summary = self._helper_label("Select a group to see its faces.", tooltip=FACE_HELP["cluster_faces"])
         self.face_results_cluster_explanation = self._helper_label("", tooltip=FACE_HELP["cluster_faces"])
         self.face_results_cluster_suggestion = self._helper_label("", tooltip=FACE_HELP["save_named_examples"])
         face_results_layout.addWidget(self.face_results_cluster_summary)
@@ -2447,6 +2562,7 @@ class SearchPane(QWidget):
         self.face_results_membership_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.face_results_membership_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.face_results_membership_table.setMaximumHeight(180)
+        self.face_results_membership_table.hide()
         face_results_layout.addWidget(self.face_results_membership_table)
         self.results_list = QListWidget()
         self.results_list.setAccessibleName("Search results")
@@ -2533,11 +2649,7 @@ class SearchPane(QWidget):
         self.task_panel_toggle.setToolTip("Collapse the task panel to give results more room.")
         apply_icon(self.task_panel_toggle, "collapse")
         self.task_panel_toggle.toggled.connect(self._set_task_panel_visible)
-        self.gallery_layout.addWidget(self.task_panel_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
-        self.gallery_layout.addWidget(self.status_label)
-        self.gallery_layout.addWidget(self.progress_bar)
         self.results_toolbar = self._build_results_toolbar()
-        self.gallery_layout.addWidget(self.results_toolbar)
         self.face_results_context_bar = QWidget(self.gallery_panel)
         context_layout = QHBoxLayout(self.face_results_context_bar)
         context_layout.setContentsMargins(0, 0, 0, 0)
@@ -2559,10 +2671,14 @@ class SearchPane(QWidget):
         self.face_photos_back_button.setToolTip("Restore the folder photo filter and position used before opening these results.")
         self.face_photos_back_button.clicked.connect(self._restore_folder_photos)
         self.face_photos_back_button.hide()
+        context_layout.addWidget(self.task_panel_toggle)
         context_layout.addWidget(self.face_results_context_label, stretch=1)
         context_layout.addWidget(self.face_photo_filter)
         context_layout.addWidget(self.face_photos_back_button)
         self.gallery_layout.addWidget(self.face_results_context_bar)
+        self.gallery_layout.addWidget(self.status_label)
+        self.gallery_layout.addWidget(self.progress_bar)
+        self.gallery_layout.addWidget(self.results_toolbar)
         self._set_results_kind("none")
         self._setup_results_gallery()
         self.face_review_results_tabs.addTab(self.results_gallery, "Photos")
@@ -2945,7 +3061,12 @@ class SearchPane(QWidget):
 
         selected_entry: dict[str, object] | None = None
         best_score: tuple[int, int, int, int, int, int] | None = None
-        for candidate in self._iter_face_review_db_candidates(scope_key=scope_key, active_db_path=active_db_path):
+        candidates = (
+            [{"db_path": active_db_path, "runtime_root": self._face_review_runtime_root_for_db_path(active_db_path), "rank": 0}]
+            if getattr(active_service, "store_names_locally", False)
+            else self._iter_face_review_db_candidates(scope_key=scope_key, active_db_path=active_db_path)
+        )
+        for candidate in candidates:
             metrics = self._face_review_db_metrics(Path(candidate["db_path"]), folder_value)
             entry = dict(candidate)
             entry.update(metrics)
@@ -3412,6 +3533,8 @@ class SearchPane(QWidget):
                     mode,
                     detector_id,
                     embedder_id,
+                    saved_cache_dir=Path(self.settings.cache_dir)
+                    if getattr(self.face_service_global, "store_names_locally", False) else None,
                 )
             else:
                 effective_detector_id = self._resolve_available_face_detector_id(mode, detector_id)
@@ -4193,6 +4316,8 @@ class SearchPane(QWidget):
         if self._startup_face_ready is False:
             message = self._startup_face_message or "Face model readiness has not been confirmed."
             self.status_label.setText(f"Face model setup required. {message}")
+            if self._pending_face_scan is not None:
+                self._pending_face_scan_waiting_for_settings_result = True
             self._show_settings_recovery_error(
                 "Face models are not ready",
                 f"ClusterLens cannot {action_label} yet.\n\n{message}",
@@ -4222,6 +4347,8 @@ class SearchPane(QWidget):
         if downloadable_model:
             self.install_face_model_requested.emit(downloadable_model)
         else:
+            if self._pending_face_scan is not None:
+                self._pending_face_scan_waiting_for_settings_result = True
             infoBox("Face model setup required", f"{message}\n\nSettings > Face Models will open next.")
             self.open_face_model_settings_requested.emit()
         return False
@@ -4254,7 +4381,14 @@ class SearchPane(QWidget):
             if button is not None
         )
         for button in self._mode_required_buttons:
-            can_open_setup = self._startup_face_ready is not False and button in setup_actions
+            checking = self._startup_face_message.casefold().startswith("checking ")
+            can_open_setup = (
+                self._startup_face_ready is not False and button in setup_actions
+            ) or (
+                button is getattr(self, "face_scan_button", None)
+                and self._startup_face_ready is False
+                and not checking
+            )
             self._set_guarded_action_enabled(button, (not busy) and (ready or can_open_setup))
         for widget_name, action in (
             ("face_scan_button", "detect"),
@@ -4287,7 +4421,17 @@ class SearchPane(QWidget):
             # A previous failed readiness check may have disabled every action.
             # Restore the normal guarded state once the next local check passes.
             self._set_busy(busy)
+            self._resume_pending_face_scan_if_ready()
             return
+        if (
+            self._pending_face_scan is not None
+            and not self._startup_face_message.casefold().startswith("checking ")
+        ):
+            # A completed readiness pass that still reports unavailable assets
+            # ends the prior setup attempt; a later unrelated model change must
+            # not silently launch the old Detect request.
+            self._pending_face_scan = None
+            self._pending_face_scan_waiting_for_settings_result = False
         self._update_face_mode_status()
         allowed = {
             getattr(self, "face_choose_pipeline_button", None),
@@ -4305,6 +4449,43 @@ class SearchPane(QWidget):
                 button.setAccessibleDescription(
                     self._startup_face_message or "Face model setup is required."
                 )
+        # Keep Detect actionable once the startup check has completed and
+        # reported missing assets. Clicking it opens model setup and records
+        # the exact scope for a safe continuation after readiness is restored.
+        # During the check itself, the action remains disabled.
+        scan_button = getattr(self, "face_scan_button", None)
+        checking = self._startup_face_message.casefold().startswith("checking ")
+        if scan_button is not None and not checking:
+            try:
+                busy = bool(self._active_thread is not None and self._active_thread.isRunning())
+            except Exception:
+                busy = False
+            scan_button.setEnabled(not busy)
+
+    def set_people_workspace_active(self, active: bool) -> None:
+        """Track whether a pending Detect request still belongs to the visible workspace."""
+
+        self._people_workspace_active = bool(active)
+        if not self._people_workspace_active:
+            self._end_guided_face_review()
+            self._pending_face_scan = None
+            self._pending_face_scan_waiting_for_settings_result = False
+
+    def cancel_pending_face_scan(self) -> None:
+        """Forget a Detect continuation when model setup was dismissed without changes."""
+
+        self._pending_face_scan = None
+        self._pending_face_scan_waiting_for_settings_result = False
+
+    def finish_face_model_settings(self, *, allow_resume: bool) -> None:
+        """Resolve a pending Detect action after the blocking Face Models dialog closes."""
+
+        self._pending_face_scan_waiting_for_settings_result = False
+        if not allow_resume:
+            self._pending_face_scan = None
+            return
+        if self._startup_face_ready:
+            self._resume_pending_face_scan_if_ready()
     def _build_global_controls(self) -> None:
         self.sidebar_scroll = QScrollArea(self.sidebar_panel)
         self.sidebar_scroll.setWidgetResizable(True)
@@ -4372,29 +4553,24 @@ class SearchPane(QWidget):
         # second card repeated the same context and consumed valuable task-rail
         # height without exposing another capability.
         self.face_pipeline_summary_group = workspace_group
-        pipeline_actions_widget = QWidget(workspace_group)
-        pipeline_actions = ResponsiveFlowLayout(pipeline_actions_widget, spacing=6)
+        pipeline_actions = ResponsiveFlowLayout(spacing=6)
         self.face_choose_pipeline_button = QPushButton("Pipeline…")
         self.face_choose_pipeline_button.setProperty("kind", "secondary")
         self.face_choose_pipeline_button.setToolTip(
             "Choose detector, embedder, quality, cascade, and recognition settings."
         )
-        self.face_choose_pipeline_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.face_choose_pipeline_button.setMinimumWidth(0)
         apply_icon(self.face_choose_pipeline_button, "settings")
         self.face_choose_pipeline_button.clicked.connect(self.face_pipeline_controls_requested.emit)
         pipeline_actions.addWidget(self.face_choose_pipeline_button)
         self._action_buttons.append(self.face_choose_pipeline_button)
         self.face_model_settings_button = QPushButton("Models…")
         self.face_model_settings_button.setProperty("kind", "secondary")
-        self.face_model_settings_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.face_model_settings_button.setMinimumWidth(0)
         self.face_model_settings_button.setToolTip("Install or manage local face detector and embedder models.")
         apply_icon(self.face_model_settings_button, "metadata")
         self.face_model_settings_button.clicked.connect(self.open_face_model_settings_requested.emit)
         pipeline_actions.addWidget(self.face_model_settings_button)
         self._action_buttons.append(self.face_model_settings_button)
-        workspace_layout.addWidget(pipeline_actions_widget)
+        workspace_layout.addLayout(pipeline_actions)
         self.global_controls_layout.addWidget(workspace_group)
 
         actions_group, actions_layout = self._group_box("Face Settings", tooltip=FACE_HELP["face_detector"])
@@ -4683,6 +4859,7 @@ class SearchPane(QWidget):
         widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         bar = FlowLayout(widget)
         self.results_open_btn = QPushButton("Open photos")
+        self.results_open_btn.setToolTip("View these results in the shared photo viewer and return to the current workspace when it closes.")
         self.results_append_btn = QPushButton("Add to current photo set")
         self.results_export_btn = QPushButton("Export Paths")
         bar.addWidget(self.results_open_btn)
@@ -4832,6 +5009,16 @@ class SearchPane(QWidget):
             self.face_photo_filter.hide()
             self.face_photos_back_button.show()
             return
+        if tabs.currentIndex() == 2 and self._is_all_faces_tab_label(self.tabs.tabText(self.tabs.currentIndex())):
+            if self._face_album_loaded:
+                label.setText(f"Saved face library · {counted(self._face_album_total_groups, 'matching group')}")
+                label.setToolTip(self._face_album_summary_text)
+            else:
+                label.setText("Loading the saved face library…")
+                label.setToolTip("")
+            self.face_photo_filter.hide()
+            self.face_photos_back_button.hide()
+            return
         loaded_review_images = list(getattr(self, "_face_review_all_images", []) or [])
         scanned_count = sum(
             1
@@ -4840,10 +5027,15 @@ class SearchPane(QWidget):
         )
         loaded_count = len(loaded_review_images)
         filter_label = str(self.face_photo_filter.currentText() or "With Faces")
-        label.setText(
+        detail = (
             f"{folder_label} | {loaded_and_showing(loaded_count, photo_count, 'photo')} ({filter_label}) | "
-            f"{counted(face_count, 'visible face')} | {scanned_count}/{loaded_count} photos scanned"
+            f"{counted(face_count, 'visible face')} | Saved results: {scanned_count}/{loaded_count} photos indexed"
         )
+        if callable(getattr(self, "people_scan_requested", None)):
+            label.setText(f"Saved results · {scanned_count:,}/{loaded_count:,} photos indexed · {counted(face_count, 'face')}")
+            label.setToolTip(detail)
+        else:
+            label.setText(detail)
         self.face_photo_filter.show()
         self.face_photos_back_button.hide()
 
@@ -4970,6 +5162,11 @@ class SearchPane(QWidget):
 
     def _emit_people_section_changed(self) -> None:
         section = self._current_people_section()
+        if self._guided_face_review_active and section and section != "review_name":
+            self._end_guided_face_review()
+        if self._pending_face_scan is not None and section and section != "detect":
+            self._pending_face_scan = None
+            self._pending_face_scan_waiting_for_settings_result = False
         if section:
             self.people_section_changed.emit(section)
 
@@ -5033,15 +5230,20 @@ class SearchPane(QWidget):
             self._reset_detected_face_arrangement()
             self._pause_detected_faces_publish()
             tab_name = "face_results"
-            if self._face_review_cache_complete:
+            if self._is_all_faces_tab_label(self.tabs.tabText(self.tabs.currentIndex())):
+                self.face_results_summary.setText(
+                    self._face_album_summary_text if self._face_album_loaded else "Loading the saved face library…"
+                )
+            elif self._face_review_cache_complete:
                 self._sync_face_review_result_groups(force=True)
                 self._schedule_face_result_tile_loads()
             else:
-                self.face_results_summary.setText("Preparing review data in the background. Face Groups will be available when it is ready.")
+                self.face_results_summary.setText("Loading saved face groups…")
         else:
             self._reset_detected_face_arrangement()
             self._pause_detected_faces_publish()
             tab_name = "photos"
+        self._update_face_results_context()
         self._log_face_event("review_results_tab_changed", tab=tab_name)
 
     def _setup_results_gallery(self) -> None:
@@ -6366,6 +6568,8 @@ class SearchPane(QWidget):
         if not isinstance(image, QImage) or image.isNull():
             return
         self._remember_face_tile_image(key, image)
+        if key == getattr(self, "people_photo_preview_key", None):
+            self.people_photo_preview.setPixmap(QPixmap.fromImage(image))
         self._notify_face_tile_models_for_key(key)
         self._refresh_detected_faces_summary_for_key(key)
         self._refresh_face_result_hover_popup_if_needed()
@@ -6382,6 +6586,8 @@ class SearchPane(QWidget):
         if isinstance(key, tuple):
             self._face_tile_failed_keys.add(key)
             self._face_tile_failure_messages[key] = str(error or "unavailable")
+            if key == getattr(self, "people_photo_preview_key", None):
+                self.people_photo_preview.setText("Photo unavailable")
             self._notify_face_tile_models_for_key(key)
             self._refresh_detected_faces_summary_for_key(key)
         if LOGGER.isEnabledFor(10):
@@ -6713,12 +6919,21 @@ class SearchPane(QWidget):
         self._set_guarded_action_enabled(self.face_detected_remove_button, has_selection and not ignored_view)
         self._set_guarded_action_enabled(self.face_detected_jump_button, has_selection)
         self._set_guarded_action_enabled(self.face_detected_edit_button, has_selection)
-        self._apply_face_action_eligibility(
+        can_name = self._apply_face_action_eligibility(
             self.face_detected_name_button,
             "name",
             indexed_refs=searchable_selected,
             ignored_view=ignored_view,
         )
+        if hasattr(self, "people_next_name"):
+            production = callable(getattr(self, "people_scan_requested", None))
+            for button in (self.people_next_name, self.people_skip_face, self.people_undo_name):
+                button.setVisible(production and not self._guided_face_review_active)
+            self.people_next_name.setEnabled(production and can_name)
+            self.people_skip_face.setEnabled(production and has_selection)
+            self.people_undo_name.setEnabled(production and not self._read_only_mode and self._active_job is None)
+            if production:
+                self._update_people_original_preview(any_selected)
         can_find_similar = self._apply_face_action_eligibility(
             self.face_detected_find_button,
             "find_similar",
@@ -6775,6 +6990,9 @@ class SearchPane(QWidget):
         menu_button = getattr(self, "face_detected_actions_menu_button", None)
         if menu_button is not None:
             menu_button.setEnabled(any(button.isEnabled() for _action, button in overflow))
+        if self._guided_face_review_active:
+            self._set_guided_face_review_presentation(True)
+        self._update_guided_face_review_actions()
 
     def _on_detected_face_label_filter_changed(self, _index: int) -> None:
         """Reapply the cached review so each face filter starts from the full scope."""
@@ -7116,7 +7334,539 @@ class SearchPane(QWidget):
             f"{self._face_cluster_backend_label(backend)} similarity group(s). Names were not changed."
         )
 
+    def _guided_face_review_scope_key(self) -> tuple[object, ...]:
+        service = self._active_face_service()
+        return (
+            tuple(sorted(str(root) for root in self._current_scope_roots())),
+            tuple(str(path) for path in self._explicit_review_scope_paths),
+            str(self.current_face_mode()),
+            str(getattr(service, "db_path", "") or ""),
+        )
+
+    def start_guided_face_review(self) -> None:
+        """Start a scoped, group-first pass over saved unnamed face embeddings.
+
+        The shell calls this only after the user explicitly opens Review & Name.
+        It uses the current folder review and stored embeddings; it never scans
+        source photos or includes face rows outside the active roots.
+        """
+        roots = tuple(str(root) for root in self._current_scope_roots())
+        explicit_paths = tuple(str(path) for path in self._explicit_review_scope_paths)
+        if not roots:
+            self.status_label.setText("Choose active photo folders before reviewing saved faces.")
+            return
+        already_guided = self._guided_face_review_active
+        if not already_guided:
+            self._guided_review_results_tab_index = self.face_review_results_tabs.currentIndex()
+            self._guided_face_label_filter_index = self.face_detected_label_filter_combo.currentIndex()
+            sidebar = getattr(self, "sidebar_panel", None)
+            if sidebar is not None:
+                self._guided_sidebar_was_visible = not sidebar.isHidden()
+                self._guided_splitter_sizes = list(self.workspace_splitter.sizes())
+            tab_bar = self.face_review_results_tabs.tabBar()
+            self._guided_nested_tabbar_was_visible = not tab_bar.isHidden()
+            self._guided_nested_tab_visibility = tuple(
+                tab_bar.isTabVisible(index) for index in range(self.face_review_results_tabs.count())
+            )
+            self._guided_label_filter_was_visible = not self.face_detected_label_filter_combo.isHidden()
+        if self.face_detected_label_filter_combo.currentData() != "unlabeled":
+            index = self.face_detected_label_filter_combo.findData("unlabeled")
+            if index >= 0:
+                self.face_detected_label_filter_combo.setCurrentIndex(index)
+        self._guided_face_review_active = True
+        self._guided_face_review_start_pending = True
+        self._guided_face_review_scope = self._guided_face_review_scope_key()
+        self._guided_face_review_queue = []
+        self._guided_face_review_after_ref = None
+        self._guided_face_review_has_more = False
+        self._guided_face_review_unlabelled_refs.clear()
+        self._guided_face_review_position = 0
+        self._guided_face_review_skipped.clear()
+        self._guided_face_review_last_named_position = None
+        self._guided_face_review_last_named_name = ""
+        self._guided_face_review_last_named_refs = ()
+        self._guided_face_review_last_group_refs = ()
+        self._guided_face_review_undo_token = ""
+        self._guided_face_review_undo_pending = False
+        self._set_guided_face_review_presentation(True)
+        if hasattr(self, "face_library_tabs"):
+            if not already_guided:
+                self._guided_face_library_tab_index = self.face_library_tabs.currentIndex()
+            self.face_library_tabs.setCurrentIndex(1)
+        self.face_review_results_tabs.setCurrentWidget(self.face_detected_faces_panel)
+        self._launch_guided_face_review_grouping()
+
+    def _set_guided_face_review_presentation(self, active: bool) -> None:
+        """Show only the controls needed for the guided review task."""
+        active = bool(active)
+        panel = getattr(self, "guided_review_panel", None)
+        if panel is not None:
+            panel.setVisible(active)
+        sidebar = getattr(self, "sidebar_panel", None)
+        if sidebar is not None:
+            if active and not self._guided_face_review_ui_active:
+                if not self._guided_face_review_active:
+                    self._guided_sidebar_was_visible = not sidebar.isHidden()
+                    self._guided_splitter_sizes = list(self.workspace_splitter.sizes())
+                sidebar.hide()
+                self.workspace_splitter.setSizes([0, max(1, self.workspace_splitter.width())])
+            elif not active and self._guided_face_review_ui_active:
+                sidebar.setVisible(self._guided_sidebar_was_visible)
+                if self._guided_splitter_sizes:
+                    self.workspace_splitter.setSizes(self._guided_splitter_sizes)
+                self._guided_splitter_sizes = []
+        if not hasattr(self, "face_review_results_tabs"):
+            self._guided_face_review_ui_active = active
+            return
+        tab_bar = self.face_review_results_tabs.tabBar()
+        if active and not self._guided_face_review_ui_active:
+            if not self._guided_face_review_active:
+                self._guided_nested_tabbar_was_visible = not tab_bar.isHidden()
+                self._guided_nested_tab_visibility = tuple(
+                    tab_bar.isTabVisible(index) for index in range(self.face_review_results_tabs.count())
+                )
+                self._guided_label_filter_was_visible = not self.face_detected_label_filter_combo.isHidden()
+        for index in range(self.face_review_results_tabs.count()):
+            tab_bar.setTabVisible(index, not active or self.face_review_results_tabs.widget(index) is self.face_detected_faces_panel)
+        self.face_detected_label_filter_combo.setEnabled(not active)
+        tab_bar.setVisible(not active)
+        self.face_detected_label_filter_combo.setVisible(not active)
+        self.people_photo_preview.setVisible(False if active else self.people_photo_preview.pixmap() is not None)
+        self.people_view_original.setVisible(False if active else self.people_view_original.isEnabled())
+        for name in (
+            "face_detected_find_button",
+            "face_detected_arrange_button",
+            "face_detected_name_button",
+            "face_detected_actions_menu_button",
+        ):
+            control = getattr(self, name, None)
+            if control is not None:
+                control.setVisible(not active)
+        for control in (self.people_next_name, self.people_skip_face, self.people_undo_name):
+            control.setVisible(False)
+        if not active:
+            tab_bar.setVisible(self._guided_nested_tabbar_was_visible)
+            for index, visible in enumerate(self._guided_nested_tab_visibility[:self.face_review_results_tabs.count()]):
+                tab_bar.setTabVisible(index, visible)
+            self.face_detected_label_filter_combo.setVisible(self._guided_label_filter_was_visible)
+        self._guided_face_review_ui_active = active
+
+    def _launch_guided_face_review_grouping(self) -> None:
+        if not self._guided_face_review_active:
+            return
+        if self._guided_face_review_scope != self._guided_face_review_scope_key():
+            self._end_guided_face_review()
+            self.status_label.setText("The active Roots or People scope changed. Start review again.")
+            return
+        roots = tuple(self._current_scope_roots())
+        explicit_paths = tuple(self._explicit_review_scope_paths)
+        request_id = int(self._face_detected_arrangement_request_id) + 1
+        self._face_detected_arrangement_request_id = request_id
+        service = self._active_face_service()
+        backend_values = list(self.current_face_cluster_backends())
+        backend = str(backend_values[0] if backend_values else self._default_face_cluster_backend())
+        backend_options = self.current_face_cluster_backend_options()
+        outlier_policy = self.current_face_cluster_outlier_policy()
+        min_score = float(self.face_min_score.value()) if hasattr(self, "face_min_score") else 0.0
+        requested_clusters = int(self.face_cluster_count.value()) if hasattr(self, "face_cluster_count") else 12
+        include_tiny = self._show_tiny_detections_enabled()
+        scope_key = self._guided_face_review_scope
+        after_ref = self._guided_face_review_after_ref
+        small_machine = bool(getattr(service, "small_machine_profile", False))
+
+        def run(progress, cancel_check):
+            record_loader = getattr(service, "load_all_records", None)
+            if not callable(record_loader):
+                raise RuntimeError("The saved face library cannot load scoped review records.")
+            progress(2, "Loading saved faces from the active Roots…")
+            records = list(_call_with_optional_cancel(
+                record_loader,
+                folder_prefix="",
+                scope_roots=roots,
+                candidate_paths=list(explicit_paths) or None,
+                include_tiny_faces=include_tiny,
+                include_hidden=False,
+                unlabeled_only=small_machine,
+                after_ref=after_ref if small_machine else None,
+                limit=(SMALL_MACHINE_FACE_REVIEW_MAX_FACES + 1) if small_machine else None,
+                cancel_check=cancel_check,
+            ) or [])
+            has_more = small_machine and len(records) > SMALL_MACHINE_FACE_REVIEW_MAX_FACES
+            if has_more:
+                records = records[:SMALL_MACHINE_FACE_REVIEW_MAX_FACES]
+            if not small_machine:
+                records = [record for record in records if not str(getattr(record, "person_name", "") or "").strip()]
+            refs = list(dict.fromkeys((str(record.image_path), int(record.face_index)) for record in records))
+            if len(refs) < 2:
+                return (records, None, "", has_more)
+            progress(5, f"Grouping {len(refs)} saved unnamed face(s) by their stored embeddings…")
+            try:
+                comparison = _call_with_optional_cancel(
+                    service.cluster_faces_compare,
+                    num_clusters=min(requested_clusters, len(refs)),
+                    min_face_score=min_score,
+                    backends=[backend],
+                    outlier_policy=outlier_policy,
+                    backend_options_by_backend={backend: dict(backend_options)} if backend_options else None,
+                    scope_roots=roots,
+                    candidate_paths=list(explicit_paths) or None,
+                    face_refs=refs,
+                    include_tiny_faces=include_tiny,
+                    cancel_check=cancel_check,
+                )
+                return records, comparison, "", has_more
+            except Cancelled:
+                raise
+            except Exception as exc:
+                return records, None, str(exc), has_more
+
+        def done(result):
+            self._guided_face_review_job = None
+            if (
+                not self._guided_face_review_active
+                or request_id != self._face_detected_arrangement_request_id
+            ):
+                return
+            if scope_key != self._guided_face_review_scope_key():
+                self._end_guided_face_review()
+                self.status_label.setText("The active folder or People scope changed. Start review again.")
+                return
+            records, comparison, grouping_error, has_more = result
+            self._guided_face_review_has_more = bool(has_more)
+            if records:
+                last = records[-1]
+                self._guided_face_review_after_ref = (str(last.image_path), int(last.face_index))
+            items_snapshot = tuple(
+                FaceTileItem(
+                    image_path=str(record.image_path),
+                    face_index=int(record.face_index),
+                    bbox=tuple(int(value) for value in record.face_bbox),
+                    title=f"Unlabeled\n{Path(str(record.image_path)).name}",
+                    tooltip=f"{record.image_path}\nface #{int(record.face_index) + 1}\nSaved embedding review",
+                    status=str(getattr(record, "quality_status", "saved") or "saved"),
+                    saved_face_index=int(record.face_index),
+                    payload=record,
+                )
+                for record in records
+            )
+            refs_snapshot = tuple((str(record.image_path), int(record.face_index)) for record in records)
+            item_by_ref = {self._face_ref_from_tile_item(item): item for item in items_snapshot}
+            if not refs_snapshot:
+                self._guided_face_review_start_pending = False
+                self._guided_face_review_queue = []
+                self._guided_face_review_unlabelled_refs.clear()
+                self.guided_review_summary.setText("No saved unnamed faces remain in the active Roots.")
+                self._update_guided_face_review_actions()
+                return
+            grouped: list[tuple[tuple[str, int], ...]] = []
+            clusters = dict(getattr(comparison, "clusters_by_key", {}).get(backend, {}) or {}) if comparison is not None else {}
+            for cluster_id, members in clusters.items():
+                if int(cluster_id) == -1:
+                    continue
+                member_refs = {
+                    (str(member.image_path), int(member.face_index))
+                    for member in list(members or [])
+                }
+                cluster_refs = tuple(ref for ref in refs_snapshot if ref in member_refs and ref in item_by_ref)
+                if len(cluster_refs) >= 2:
+                    grouped.append(cluster_refs)
+            grouped.sort(key=lambda group: (-len(group), group[0]))
+            grouped_refs = {ref for group in grouped for ref in group}
+            grouped.extend((ref,) for ref in refs_snapshot if ref not in grouped_refs and ref in item_by_ref)
+            self._guided_face_review_start_pending = False
+            self._guided_face_review_queue = grouped
+            self._guided_face_review_unlabelled_refs = set(refs_snapshot)
+            self._guided_face_review_position = 0
+            self._show_detected_face_arrangement(
+                comparison,
+                source_items=list(items_snapshot),
+                source_refs=set(refs_snapshot),
+                selected_refs=set(grouped[0]) if grouped else set(),
+                backend=backend,
+            )
+            if grouping_error:
+                self.status_label.setText("Similarity grouping is unavailable. Continuing with individual faces.")
+            elif has_more:
+                self.status_label.setText(
+                    f"Grouped this batch of {len(records):,} unnamed faces. More faces will load after this batch is reviewed."
+                )
+            else:
+                self.status_label.setText("Saved face review is ready.")
+            self._select_guided_face_review_item()
+
+        self._guided_face_review_job = self._start_job("Preparing guided face review", run, done)
+
+    def _select_guided_face_review_item(self) -> None:
+        if not self._guided_face_review_active:
+            return
+        if self._guided_face_review_scope != self._guided_face_review_scope_key():
+            self._end_guided_face_review()
+            self.guided_review_summary.setText("The active folder or People scope changed. Start review again.")
+            return
+        if self._guided_face_review_position >= len(self._guided_face_review_queue):
+            if self._guided_face_review_has_more:
+                self._guided_face_review_has_more = False
+                self.guided_review_summary.setText("This batch is complete. Loading the next bounded batch of unnamed faces…")
+                self._launch_guided_face_review_grouping()
+                return
+            self.guided_review_summary.setText("Review complete. No queued unnamed faces remain in this folder.")
+            self.guided_name_button.setEnabled(False)
+            self.guided_skip_button.setEnabled(False)
+            return
+        current = self._guided_face_review_queue[self._guided_face_review_position]
+        self._select_detected_grouped_refs(set(current))
+        if len(current) > 1:
+            self.guided_review_summary.setText(
+                f"Group {self._guided_face_review_position + 1} of {len(self._guided_face_review_queue)} · "
+                f"{len(current)} faces · Deselect mismatches before naming."
+            )
+            self.guided_skip_button.setText("Skip group")
+        else:
+            self.guided_review_summary.setText(
+                f"Face {self._guided_face_review_position + 1} of {len(self._guided_face_review_queue)}"
+            )
+            self.guided_skip_button.setText("Skip face")
+        self._update_guided_face_review_actions()
+
+    def _reconcile_guided_face_review_queue(self) -> None:
+        """Drop newly named or out-of-scope refs after a review refresh."""
+        if not self._guided_face_review_active:
+            return
+        if self._guided_face_review_scope != self._guided_face_review_scope_key():
+            self._end_guided_face_review()
+            self.status_label.setText("The active folder or People scope changed. Start review again.")
+            return
+        if self._face_detected_publish_in_progress or self._face_review_stream_in_progress:
+            return
+        available = self._guided_face_review_unlabelled_refs
+        prefix = self._guided_face_review_queue[:self._guided_face_review_position]
+        remaining = [
+            tuple(ref for ref in group if ref in available)
+            for group in self._guided_face_review_queue[self._guided_face_review_position:]
+        ]
+        self._guided_face_review_queue = prefix + [group for group in remaining if group]
+        self._select_guided_face_review_item()
+
+    def _update_guided_face_review_actions(self) -> None:
+        if not self._guided_face_review_active:
+            return
+        if self._guided_face_review_position >= len(self._guided_face_review_queue):
+            current = ()
+        else:
+            current = self._guided_face_review_queue[self._guided_face_review_position]
+        selected = tuple(self._selected_detected_face_indexed_refs())
+        selected_subset = bool(selected) and set(selected).issubset(set(current)) and len(selected) == len(set(selected))
+        scope_valid = bool(current) and self._guided_face_review_scope == self._guided_face_review_scope_key()
+        in_scope = scope_valid and set(current).issubset(self._guided_face_review_unlabelled_refs)
+        allowed, _reason = self._face_action_eligibility("name", indexed_refs=list(current)) if in_scope else (False, "")
+        self.guided_name_button.setEnabled(bool(allowed and selected_subset and not self._read_only_mode and self._active_job is None))
+        self.guided_skip_button.setEnabled(bool(current and (not selected or set(selected).issubset(set(current))) and self._active_job is None))
+        self.guided_undo_button.setEnabled(
+            bool(self._guided_face_review_undo_token)
+            and self._guided_face_review_last_named_position is not None
+            and bool(self._guided_face_review_last_named_refs)
+            and not self._read_only_mode and self._active_job is None
+        )
+        self.guided_manage_person_button.setEnabled(bool(current))
+        for action, button in getattr(self, "_guided_options_actions", ()):
+            action.setEnabled(button.isEnabled())
+
+    def _name_guided_review_group(self) -> None:
+        if not self._guided_face_review_active or self._guided_face_review_position >= len(self._guided_face_review_queue):
+            return
+        group_refs = tuple(self._guided_face_review_queue[self._guided_face_review_position])
+        refs = list(self._selected_detected_face_indexed_refs())
+        if (
+            self._guided_face_review_scope != self._guided_face_review_scope_key()
+            or not refs or not set(refs).issubset(set(group_refs))
+        ):
+            self.status_label.setText("The review selection or active folder changed. Reselect the current review item before naming it.")
+            self._update_guided_face_review_actions()
+            return
+        if not self._require_face_action_eligibility("name", indexed_refs=refs):
+            return
+        name = self._prompt_for_face_identity_name(title="Name face group" if len(refs) > 1 else "Name face", label="Confirm the person’s name")
+        if not name:
+            return
+        if self._guided_face_review_scope != self._guided_face_review_scope_key() or tuple(self._selected_detected_face_indexed_refs()) != tuple(refs):
+            self.status_label.setText("The review selection or active folder changed. No name was saved.")
+            return
+        scope = self._guided_face_review_scope
+        position = self._guided_face_review_position
+        selected_refs = tuple(refs)
+
+        def _on_saved(result) -> None:
+            if (
+                not self._guided_face_review_active
+                or self._guided_face_review_scope != scope
+                or self._guided_face_review_scope_key() != scope
+                or self._guided_face_review_position != position
+                or position >= len(self._guided_face_review_queue)
+                or tuple(self._guided_face_review_queue[position]) != group_refs
+            ):
+                return
+            self._advance_guided_face_review(
+                result,
+                selected_refs,
+                expected_scope=scope,
+                expected_position=position,
+                expected_group=group_refs,
+                person_name=str(name).strip(),
+            )
+
+        self._save_face_refs_name(
+            refs,
+            source_label="Guided People review",
+            person_name_override=name,
+            only_unlabeled=True,
+            on_saved=_on_saved,
+        )
+
+    def _advance_guided_face_review(
+        self, result=None, requested_refs=(), *, expected_scope=None,
+        expected_position=None, expected_group=None, person_name="",
+    ) -> None:
+        if (
+            not self._guided_face_review_active
+            or (expected_scope is not None and (
+                self._guided_face_review_scope != expected_scope
+                or self._guided_face_review_scope_key() != expected_scope
+            ))
+            or (expected_position is not None and self._guided_face_review_position != expected_position)
+            or self._guided_face_review_position >= len(self._guided_face_review_queue)
+        ):
+            return
+        refs = tuple(requested_refs or self._guided_face_review_queue[self._guided_face_review_position])
+        current = self._guided_face_review_queue[self._guided_face_review_position]
+        if expected_group is not None and tuple(current) != tuple(expected_group):
+            return
+        if hasattr(result, "affected_refs"):
+            affected = set((str(path), int(face)) for path, face in (getattr(result, "affected_refs", ()) or ()))
+            skipped = set((str(path), int(face)) for path, face in (getattr(result, "skipped_refs", ()) or ()))
+        else:
+            affected = set(refs)
+            skipped = set()
+        affected.intersection_update(refs)
+        skipped.intersection_update(refs)
+        undo_token = str(getattr(result, "undo_token", "") or "").strip()
+        if affected:
+            self._guided_face_review_last_named_position = self._guided_face_review_position
+            self._guided_face_review_last_named_name = str(person_name or "").strip()
+            self._guided_face_review_last_named_refs = tuple(ref for ref in refs if ref in affected)
+            self._guided_face_review_last_group_refs = tuple(ref for ref in current if ref not in skipped)
+            self._guided_face_review_undo_token = undo_token
+        completed = affected | skipped
+        self._guided_face_review_unlabelled_refs.difference_update(completed)
+        remaining = tuple(ref for ref in current if ref not in completed)
+        if remaining:
+            self._guided_face_review_queue[self._guided_face_review_position] = remaining
+            self.status_label.setText(
+                f"Saved {len(affected)} selected face name(s); {len(skipped)} already-named face(s) were removed from review. "
+                "Deselecting a face keeps it queued."
+            )
+            self._select_guided_face_review_item()
+            return
+        if skipped and not affected:
+            self.status_label.setText(f"{len(skipped)} face(s) were already named. Moving to the next review item.")
+        self._guided_face_review_position += 1
+        self._select_guided_face_review_item()
+
+    def _skip_guided_review_group(self) -> None:
+        if not self._guided_face_review_active or self._guided_face_review_position >= len(self._guided_face_review_queue):
+            return
+        if self._guided_face_review_scope != self._guided_face_review_scope_key():
+            self._end_guided_face_review()
+            self.status_label.setText("The active Roots or People scope changed. Start review again.")
+            return
+        current = self._guided_face_review_queue[self._guided_face_review_position]
+        selected = set(self._selected_detected_face_indexed_refs())
+        if not selected.issubset(set(current)):
+            self.status_label.setText("Select only faces in the current review item before skipping it.")
+            return
+        self._guided_face_review_skipped.add(current)
+        self._guided_face_review_position += 1
+        self._select_guided_face_review_item()
+
+    def _undo_guided_review_name(self) -> None:
+        if (
+            not self._guided_face_review_undo_token
+            or self._guided_face_review_last_named_position is None
+            or not self._guided_face_review_last_named_refs
+            or not self._guided_face_review_last_group_refs
+            or self._guided_face_review_scope != self._guided_face_review_scope_key()
+        ):
+            return
+        self._guided_face_review_undo_pending = True
+        self._guided_face_review_undo_context = (
+            self._guided_face_review_scope,
+            self._guided_face_review_position,
+            self._guided_face_review_last_named_position,
+            tuple(self._guided_face_review_last_group_refs),
+            tuple(self._guided_face_review_last_named_refs),
+            self._guided_face_review_undo_token,
+        )
+        self._undo_local_names(expected_token=self._guided_face_review_undo_token)
+
+    def _manage_guided_review_person(self) -> None:
+        if self._guided_face_review_last_named_name:
+            self.manage_person_requested.emit(self._guided_face_review_last_named_name)
+            return
+        if not self._guided_face_review_active or self._guided_face_review_position >= len(self._guided_face_review_queue):
+            return
+        refs = self._guided_face_review_queue[self._guided_face_review_position]
+        names = {
+            str(getattr(item.payload, "person_name", "") or "").strip()
+            for item in self.face_detected_faces_model.items()
+            if self._face_ref_from_tile_item(item) in set(refs)
+        }
+        names.discard("")
+        if len(names) == 1:
+            self.manage_person_requested.emit(next(iter(names)))
+        else:
+            self.status_label.setText("Name this face group before opening its saved person.")
+
+    def _end_guided_face_review(self) -> None:
+        self._guided_face_review_active = False
+        self._guided_face_review_start_pending = False
+        self._guided_face_review_undo_pending = False
+        self._guided_face_review_undo_context = None
+        self._guided_face_review_queue = []
+        self._guided_face_review_position = 0
+        self._guided_face_review_scope = ()
+        self._guided_face_review_unlabelled_refs.clear()
+        self._guided_face_review_skipped.clear()
+        self._guided_face_review_last_named_name = ""
+        self._guided_face_review_last_named_refs = ()
+        self._set_guided_face_review_presentation(False)
+        if self._guided_face_library_tab_index is not None and hasattr(self, "face_library_tabs"):
+            self.face_library_tabs.setCurrentIndex(self._guided_face_library_tab_index)
+        self._guided_face_library_tab_index = None
+        if self._guided_review_results_tab_index is not None:
+            self.face_review_results_tabs.setCurrentIndex(self._guided_review_results_tab_index)
+        self._guided_review_results_tab_index = None
+        if self._guided_face_label_filter_index is not None:
+            self.face_detected_label_filter_combo.setCurrentIndex(self._guided_face_label_filter_index)
+        self._guided_face_label_filter_index = None
+        job = self._guided_face_review_job
+        self._guided_face_review_job = None
+        if job is not None:
+            try:
+                job.cancel()
+            except Exception:
+                pass
+        self._reset_detected_face_arrangement()
+
     def _on_detected_face_selection_changed(self) -> None:
+        if self._guided_face_review_active and self._guided_face_review_position < len(self._guided_face_review_queue):
+            expected = set(self._guided_face_review_queue[self._guided_face_review_position])
+            selected = set(self._selected_detected_face_indexed_refs())
+            if not selected.issubset(expected):
+                if self._guided_face_review_scope != self._guided_face_review_scope_key():
+                    self._end_guided_face_review()
+                    self.status_label.setText("The active folder or People scope changed. Start review again.")
+                else:
+                    QTimer.singleShot(0, self._select_guided_face_review_item)
+                return
         self._face_similarity_request_id += 1
         self._update_detected_face_actions()
         if self._face_selection_sync_in_progress:
@@ -7916,13 +8666,14 @@ class SearchPane(QWidget):
 
     def _clear_face_cluster_result_details(self) -> None:
         if hasattr(self, "face_results_cluster_summary"):
-            self.face_results_cluster_summary.setText("Select a face cluster group to inspect members and quality.")
+            self.face_results_cluster_summary.setText("Select a group to see its faces.")
         if hasattr(self, "face_results_cluster_explanation"):
             self.face_results_cluster_explanation.setText("")
         if hasattr(self, "face_results_cluster_suggestion"):
             self.face_results_cluster_suggestion.setText("")
         if hasattr(self, "face_results_membership_table"):
             self.face_results_membership_table.setRowCount(0)
+            self.face_results_membership_table.hide()
 
     def _set_face_cluster_result_details(self, group: FaceResultGroup | None) -> None:
         if group is None:
@@ -8017,6 +8768,7 @@ class SearchPane(QWidget):
                     }
                 )
         table.setRowCount(len(rows))
+        table.setVisible(bool(rows))
         for row, info in enumerate(rows):
             values = [
                 str(info.get("backend", "")),
@@ -8132,6 +8884,8 @@ class SearchPane(QWidget):
     def _refresh_detected_faces_summary(self) -> None:
         if not hasattr(self, "face_detected_faces_summary") or not hasattr(self, "face_detected_faces_model"):
             return
+        if getattr(self, "_people_next_face_ref", None) is not None:
+            self._select_next_review_face()
         unavailable_tile_count = self._detected_face_unavailable_tile_count()
         if self._face_review_stream_in_progress and not self._face_detected_publish_in_progress:
             self.face_detected_faces_summary.setText(
@@ -8289,6 +9043,10 @@ class SearchPane(QWidget):
         self._refresh_detected_faces_summary()
         self._update_detected_face_actions()
         self._schedule_detected_face_tile_loads()
+        if self._guided_face_review_start_pending:
+            QTimer.singleShot(0, self._launch_guided_face_review_grouping)
+        elif self._guided_face_review_active:
+            QTimer.singleShot(0, self._reconcile_guided_face_review_queue)
         self._log_face_event(
             "detected_faces_publish_complete",
             face_count=face_count,
@@ -8723,6 +9481,7 @@ class SearchPane(QWidget):
         target_index = self._people_section_tab_index(target_section)
         if target_index < 0:
             return
+        entering_detect = target_section == "detect" and self._current_people_section() != "detect"
         filter_changed = False
         if target_section in {"all_faces", "unnamed"} and hasattr(self, "face_album_label_filter_combo"):
             filter_id = "unlabeled" if target_section == "unnamed" else "all"
@@ -8735,6 +9494,8 @@ class SearchPane(QWidget):
                 filter_changed = True
 
         if target_section in {"detect", "review_name"} and hasattr(self, "face_library_tabs"):
+            if target_section == "review_name" and callable(getattr(self, "people_scan_requested", None)):
+                self.face_review_results_tabs.setCurrentWidget(self.face_detected_faces_panel)
             library_tab = 1 if target_section == "review_name" else 0
             if self.face_library_tabs.currentIndex() != library_tab:
                 self.face_library_tabs.setCurrentIndex(library_tab)
@@ -8746,6 +9507,8 @@ class SearchPane(QWidget):
             self._on_face_album_label_filter_changed()
         else:
             self.ensure_current_faces_tab_loaded()
+        if entering_detect and callable(getattr(self, "people_scan_requested", None)):
+            self.face_review_results_tabs.setCurrentIndex(0)
         self._emit_people_section_changed()
 
     def _people_section_tab_index(self, section: str) -> int:
@@ -8798,6 +9561,22 @@ class SearchPane(QWidget):
             if label == "identities":
                 self.tabs.setCurrentIndex(index)
                 return
+
+    def focus_managed_person(self, name: str) -> None:
+        """Open Manage on the requested saved identity after its list reloads."""
+        target = str(name or "").strip()
+        if not target or not hasattr(self, "face_identity_list"):
+            return
+        self._end_guided_face_review()
+        self._face_identity_selected_name = target
+        if hasattr(self, "face_identity_search"):
+            self.face_identity_search.clear()
+        if hasattr(self, "face_identity_filter"):
+            index = self.face_identity_filter.findData("all")
+            if index >= 0:
+                self.face_identity_filter.setCurrentIndex(index)
+        self._show_face_identities_tab()
+        self._request_face_identity_refresh()
 
     def _selected_identity_prototype_refs(self) -> list[tuple[str, int]]:
         refs: list[tuple[str, int]] = []
@@ -9367,7 +10146,11 @@ class SearchPane(QWidget):
         *,
         source_label: str,
         person_name_override: str | None = None,
+        next_face_ref: tuple[str, int] | None = None,
+        only_unlabeled: bool = False,
+        on_saved=None,
     ) -> None:
+        """Save selected regions. Guided callers receive the exact committed batch."""
         refs = list(dict.fromkeys((str(image_path), int(face_index)) for image_path, face_index in face_refs if str(image_path or "").strip()))
         if not refs:
             errorBox("No indexed faces selected", "Select one or more saved face tiles first.")
@@ -9382,7 +10165,11 @@ class SearchPane(QWidget):
 
         def _run(progress, cancel_check):
             progress(-1, "Saving selected face-region label...")
-            _ = cancel_check
+            if only_unlabeled:
+                return service.label_unlabeled_indexed_faces_with_metadata(
+                    person_name, refs, similarity_threshold=threshold, source="guided_review",
+                    progress=progress, cancel_check=cancel_check,
+                )
             label_with_metadata = getattr(service, "label_indexed_faces_with_metadata", None)
             if callable(label_with_metadata):
                 return label_with_metadata(
@@ -9399,6 +10186,12 @@ class SearchPane(QWidget):
             )
 
         def _done(result) -> None:
+            if only_unlabeled:
+                self._invalidate_face_data(reason="guided face names saved", refresh_active=False)
+                self.face_labels_changed.emit()
+                if callable(on_saved):
+                    on_saved(result)
+                return
             person = getattr(result, "person", result)
             if person is None:
                 failures = "; ".join(getattr(result, "failures", ()) or ())
@@ -9425,13 +10218,149 @@ class SearchPane(QWidget):
             self._reset_detected_face_arrangement()
             self._request_face_name_suggestions()
             self._refresh_pending_face_labels()
+            self._people_next_face_ref = next_face_ref
             self.refresh_face_library(reason="face refs named")
             self._maybe_refresh_global_face_album(reason="face refs named")
             self._refresh_face_identities(force_reload=True)
             self._apply_face_result_filters()
             self.face_labels_changed.emit()
+            if callable(on_saved):
+                on_saved(result)
 
         self._start_job("Saving selected face label", _run, _done)
+
+    def _update_people_original_preview(self, selected: list[tuple[str, int]]) -> None:
+        """Reuse the face-tile worker and cache for the selected full photo."""
+        available = len(selected) == 1 and self.face_review_results_tabs.currentWidget() is self.face_detected_faces_panel
+        self.people_photo_preview.setVisible(available)
+        self.people_view_original.setVisible(available)
+        if not available:
+            self.people_photo_preview_key = None
+            return
+        item = FaceTileItem(selected[0][0], -1, (0, 0, 0, 0), "", "")
+        size = self.people_photo_preview.size()
+        key = self._face_tile_cache_key_for_item(item, size)
+        self.people_photo_preview_key = key
+        self.people_photo_preview.setToolTip(Path(item.image_path).name)
+        self.people_photo_preview.setPixmap(QPixmap.fromImage(self._image_for_face_tile(item, size)))
+        self._queue_face_tile_load(item, size, priority=10)
+
+    def _next_review_face_ref(self):
+        """Find the next unnamed saved face in the current review page."""
+        view, model = self._active_detected_face_tile_view()
+        if model is not self.face_detected_faces_model:
+            return None
+        selected = self._selected_tile_indexes(view)
+        start = max((index.row() for index in selected), default=-1) + 1
+        for row in range(start, model.rowCount()):
+            item = model.item_at(row)
+            if isinstance(item, FaceTileItem) and self._detected_face_item_is_unlabelled(item):
+                ref = self._face_ref_from_tile_item(item)
+                if ref is not None:
+                    return ref
+        return None
+
+    def _select_next_review_face(self) -> None:
+        ref = self._people_next_face_ref
+        if ref is None:
+            return
+        model = self.face_detected_faces_model
+        for row in range(model.rowCount()):
+            index = model.index(row, 0)
+            if model.data(index, model.RefRole) == ref:
+                self._people_next_face_ref = None
+                self.face_detected_faces_list.selectionModel().setCurrentIndex(
+                    index, QItemSelectionModel.SelectionFlag.ClearAndSelect,
+                )
+                self.face_detected_faces_list.scrollTo(index)
+                return
+
+    def _skip_review_face(self) -> None:
+        self._people_next_face_ref = self._next_review_face_ref()
+        if self._people_next_face_ref is None:
+            self.status_label.setText("You reached the end of the loaded review.")
+        self._select_next_review_face()
+
+    def _name_and_advance(self) -> None:
+        refs = self._selected_detected_face_indexed_refs()
+        ignored = self.face_detected_label_filter_combo.currentData() == "ignored"
+        if not self._require_face_action_eligibility("name", indexed_refs=refs, ignored_view=ignored):
+            return
+        name = self._prompt_for_face_identity_name(title="Name faces", label="Person's name")
+        if name:
+            self._save_face_refs_name(
+                refs, source_label="Detected Faces", person_name_override=name,
+                next_face_ref=self._next_review_face_ref(),
+            )
+
+    def _undo_local_names(self, *, expected_token: str | None = None) -> None:
+        if self._read_only_mode:
+            return
+        service = self._active_face_service()
+
+        def done(count):
+            expected_context = self._guided_face_review_undo_context
+            context_matches = bool(
+                expected_context
+                and self._guided_face_review_undo_pending
+                and self._guided_face_review_active
+                and self._guided_face_review_scope == expected_context[0]
+                and self._guided_face_review_scope_key() == expected_context[0]
+                and self._guided_face_review_position == expected_context[1]
+                and self._guided_face_review_last_named_position == expected_context[2]
+                and tuple(self._guided_face_review_last_group_refs) == expected_context[3]
+                and tuple(self._guided_face_review_last_named_refs) == expected_context[4]
+                and self._guided_face_review_undo_token == expected_context[5]
+            )
+            if isinstance(count, dict) and count.get("error"):
+                if context_matches:
+                    self._guided_face_review_undo_pending = False
+                    self._guided_face_review_undo_context = None
+                    self._guided_face_review_undo_token = ""
+                self.status_label.setText(f"Could not undo the guided name: {count['error']}")
+                self._update_guided_face_review_actions()
+                return
+            count = int(count or 0)
+            self.status_label.setText(f"Restored the previous names for {count:,} faces." if count else "There is no naming batch to undo.")
+            if count:
+                self._invalidate_face_data(reason="face names restored")
+                self.face_labels_changed.emit()
+                if context_matches:
+                    position = int(expected_context[2] or 0)
+                    refs = self._guided_face_review_last_group_refs
+                    self._guided_face_review_unlabelled_refs.update(refs)
+                    if position < len(self._guided_face_review_queue):
+                        self._guided_face_review_queue[position] = refs
+                    else:
+                        self._guided_face_review_queue.append(refs)
+                    self._guided_face_review_position = position
+                    self._guided_face_review_undo_token = ""
+                    self._guided_face_review_last_named_position = None
+                    self._guided_face_review_last_named_name = ""
+                    self._guided_face_review_last_named_refs = ()
+                    self._guided_face_review_undo_pending = False
+                    self._guided_face_review_undo_context = None
+                    QTimer.singleShot(0, self._select_guided_face_review_item)
+            elif context_matches:
+                self._guided_face_review_undo_pending = False
+                self._guided_face_review_undo_token = ""
+                self._guided_face_review_undo_context = None
+
+        def run(_progress, _cancel):
+            try:
+                if expected_token:
+                    return _call_with_optional_cancel(
+                        service.undo_last_local_face_names,
+                        expected_token=expected_token,
+                        cancel_check=_cancel,
+                    )
+                return service.undo_last_local_face_names()
+            except Exception as exc:
+                if expected_token:
+                    return {"error": str(exc)}
+                raise
+
+        self._start_job("Undoing saved names", run, done)
 
     def _prepare_name_selected_detected_faces(self) -> None:
         refs = self._selected_detected_face_indexed_refs()
@@ -13437,7 +14366,7 @@ class SearchPane(QWidget):
             pipeline_summary.setVisible(True)
         library_tabs = getattr(self, "face_library_tabs", None)
         if library_tabs is not None:
-            library_tabs.tabBar().setVisible(True)
+            library_tabs.tabBar().setVisible(not callable(getattr(self, "people_scan_requested", None)))
             library_tabs.tabBar().setTabVisible(1, True)
         if hasattr(self, "face_search_quick_group"):
             self.face_search_quick_group.setVisible(True)
@@ -13498,6 +14427,8 @@ class SearchPane(QWidget):
         if hasattr(self, "face_scan_button"):
             self.face_scan_button.setText("Scan Folder for Faces" if advanced else "Detect Faces")
         self._refresh_face_grid_layouts(force=True)
+        if self._guided_face_review_active:
+            self._set_guided_face_review_presentation(True)
 
     def _refresh_face_library_layout(self, *, force: bool = False) -> None:
         if not hasattr(self, "face_library_grid") or not hasattr(self, "face_library_selection_grid"):
@@ -14601,7 +15532,11 @@ class SearchPane(QWidget):
     def set_explicit_review_scope_paths(self, paths: list[str]) -> None:
         """Stage an explicit Gallery set for the next user-started detection."""
 
+        previous_paths = tuple(self._explicit_review_scope_paths)
         self._explicit_review_scope_paths = tuple(dict.fromkeys(str(path) for path in paths if str(path or "").strip()))
+        if self._guided_face_review_active and previous_paths != self._explicit_review_scope_paths:
+            self._end_guided_face_review()
+            self.status_label.setText("The selected photo set changed. Start guided review again for the new set.")
         count = len(self._explicit_review_scope_paths)
         if count:
             self.face_scan_button.setText(f"Detect current photo set ({count})")
@@ -14711,10 +15646,24 @@ class SearchPane(QWidget):
         directory = self._effective_face_folder()
         scope_roots = self._current_scope_roots()
         explicit_paths = list(self._explicit_review_scope_paths)
+        request_scan = getattr(self, "people_scan_requested", None)
+        if callable(request_scan) and not explicit_paths:
+            request_scan()
+            return
         if not self._require_face_action_eligibility("detect"):
             return
+        self._pending_face_scan = {
+            "directory": str(directory or ""),
+            "scope_roots": tuple(str(path) for path in scope_roots),
+            "explicit_paths": tuple(str(path) for path in explicit_paths),
+        }
         if not self._ensure_face_models_ready("scan this folder"):
+            ready, _message = self._active_face_mode_ready_state()
+            if self._startup_face_ready is not False and ready:
+                self._pending_face_scan = None
             return
+        self._pending_face_scan = None
+        self._pending_face_scan_waiting_for_settings_result = False
         service = self._active_face_service()
         self._face_review_live_scan_generation += 1
         live_generation = int(self._face_review_live_scan_generation)
@@ -14772,6 +15721,41 @@ class SearchPane(QWidget):
             )
 
         self._start_job("Indexing faces", _run, _done)
+
+    def _resume_pending_face_scan_if_ready(self) -> None:
+        """Continue a blocked Detect request only while its exact source scope remains active."""
+
+        request = self._pending_face_scan
+        if request is None:
+            return
+        if self._pending_face_scan_waiting_for_settings_result:
+            return
+        if not self._people_workspace_active or not self.is_face_folder_tab_active():
+            self._pending_face_scan = None
+            self._pending_face_scan_waiting_for_settings_result = False
+            return
+        current_roots = tuple(str(path) for path in self._current_scope_roots())
+        current_paths = tuple(str(path) for path in self._explicit_review_scope_paths)
+        current_directory = str(self._effective_face_folder() or "")
+        if (
+            current_roots != tuple(request.get("scope_roots", ()))
+            or current_paths != tuple(request.get("explicit_paths", ()))
+            or current_directory != str(request.get("directory", ""))
+        ):
+            self._pending_face_scan = None
+            self._pending_face_scan_waiting_for_settings_result = False
+            self.status_label.setText(
+                "Face models are ready, but the Detect target changed. Review the current photo scope and start Detect again."
+            )
+            return
+        if not self._require_face_action_eligibility("detect"):
+            self._pending_face_scan = None
+            self._pending_face_scan_waiting_for_settings_result = False
+            return
+        self._pending_face_scan = None
+        self._pending_face_scan_waiting_for_settings_result = False
+        self.status_label.setText("Face models are ready. Continuing Detect for the same photo scope…")
+        QTimer.singleShot(0, self._scan_face_folder)
 
     @staticmethod
     def _payload_face_ref(payload_item: dict[str, object]) -> tuple[str, int]:
@@ -15472,6 +16456,7 @@ class SearchPane(QWidget):
         hidden_face_count = 0
         visible_face_count = 0
         review_face_count = 0
+        unnamed_face_count = 0
         for item in list(review_images or []):
             status = str(getattr(item, "review_status", "") or "").strip().lower()
             visible_count = self._face_review_visible_count(item)
@@ -15492,6 +16477,11 @@ class SearchPane(QWidget):
                 for record in tuple(getattr(item, "visible_faces", ()) or ())
                 if str(getattr(record, "quality_status", "clean") or "clean").strip().lower() in {"review", "reject"}
             )
+            unnamed_face_count += sum(
+                1
+                for record in tuple(getattr(item, "visible_faces", ()) or ())
+                if not str(getattr(record, "person_name", "") or "").strip()
+            )
         summary_text = (
             f"Loaded {counted(len(review_images), 'photo')} from {folder}. "
             f"{counted(int(detected_images), 'photo')} with visible faces, "
@@ -15503,6 +16493,16 @@ class SearchPane(QWidget):
             summary_text += f" {int(hidden_face_count)} tiny detection(s) hidden."
         if int(review_face_count):
             summary_text += f" {int(review_face_count)} face(s) still need manual review."
+        if int(not_scanned_images):
+            summary_text += (
+                f" Detect Faces to find people in {int(not_scanned_images)} unscanned "
+                f"photo{'s' if int(not_scanned_images) != 1 else ''}."
+            )
+        if int(unnamed_face_count):
+            summary_text += (
+                f" Review & Name to name or skip {int(unnamed_face_count)} unnamed "
+                f"face{'s' if int(unnamed_face_count) != 1 else ''}."
+            )
         if str(summary_notice or "").strip():
             summary_text = f"{summary_text} {str(summary_notice).strip()}".strip()
         return summary_text
@@ -18360,7 +19360,6 @@ class SearchPane(QWidget):
         face_index_actions_layout.setContentsMargins(0, 0, 0, 0)
         face_index_actions_layout.setSpacing(6)
         face_index_actions_layout.addWidget(self.face_index_button, 1)
-        face_index_actions_layout.addWidget(self.face_reindex_button)
         self.face_index_actions_widget = face_index_actions
         find_fields.addWidget(face_index_actions, 1, 1)
         find_fields.addWidget(self.face_query_faces_summary, 2, 0, 1, 2)
@@ -18531,6 +19530,11 @@ class SearchPane(QWidget):
         manage_options_layout.addWidget(self._field_widget("Outlier policy", self.face_cluster_outlier_policy_combo, tooltip=FACE_HELP["face_cluster_backend"]))
         manage_options_layout.addWidget(self.face_kmeans_options_widget)
         manage_options_layout.addWidget(self.face_hdbscan_options_widget)
+        # Standalone/test configurations may omit the Identities route. Keep
+        # the maintenance action reachable in the Find management disclosure
+        # in those configurations; production reparents it under Manage below.
+        if not self._tab_enabled("identities"):
+            manage_options_layout.addWidget(self.face_reindex_button)
         self.face_manage_options_toggle.toggled.connect(
             lambda checked: self._set_expander_state(self.face_manage_options_toggle, self.face_manage_options_panel, checked)
         )
@@ -18837,6 +19841,13 @@ class SearchPane(QWidget):
         self.face_identity_management_body = QWidget(self.face_identity_management_group)
         identity_management_layout = QVBoxLayout(self.face_identity_management_body)
         identity_management_layout.setContentsMargins(0, 0, 0, 0)
+        if self._tab_enabled("face search"):
+            self.face_index_actions_widget.layout().removeWidget(self.face_reindex_button)
+            self.face_reindex_button.setParent(self.face_identity_management_body)
+            self.face_reindex_button.setToolTip(
+                "Rebuild face index for the current active roots or routed photo set. This can take time."
+            )
+            identity_management_layout.addWidget(self.face_reindex_button)
         self.face_identity_remove_button = QPushButton("Remove From Prototype")
         self.face_identity_remove_button.clicked.connect(self._remove_selected_identity_prototype_faces)
         identity_management_layout.addWidget(self.face_identity_remove_button)
@@ -19553,6 +20564,7 @@ class SearchPane(QWidget):
     def active_scope_changed(self) -> None:
         """Invalidate root-bound review state without starting a face scan."""
 
+        self._end_guided_face_review()
         self._invalidate_worker_context()
         self._invalidate_face_review_source()
         self._cancel_face_review_stream(replaced=True)

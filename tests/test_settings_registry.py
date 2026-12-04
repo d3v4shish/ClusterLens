@@ -20,6 +20,17 @@ class FakeStore:
         self.values[key] = value
 
 
+def test_registry_loads_read_only_mode_as_a_boolean_from_existing_settings(tmp_path):
+    from PyQt6.QtCore import QSettings
+
+    registry = get_production_settings_registry()
+    for saved_value, expected in (("false", False), ("true", True)):
+        path = tmp_path / f"{saved_value}.ini"
+        path.write_text(f"[safety]\nread_only_mode={saved_value}\n", encoding="utf-8")
+        store = QSettings(str(path), QSettings.Format.IniFormat)
+        assert registry.get(store, "safety/read_only_mode") is expected
+
+
 def test_registry_validates_cpu_cuda_runtime_choices():
     registry = get_production_settings_registry()
     store = FakeStore()

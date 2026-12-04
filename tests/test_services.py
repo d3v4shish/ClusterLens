@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from PIL import Image
@@ -38,6 +38,7 @@ from app.services.face_search import (
     EditableFaceInput,
     FaceDetectionService,
     FaceIndexPerformanceConfig,
+    SMALL_MACHINE_FACE_SEARCH_BATCH_ROWS,
     FaceIndexRecord,
     IndexedFaceRecord,
     FaceIndexService,
@@ -498,6 +499,22 @@ class ServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unreadable"):
                 first.save_search("Must not overwrite", "unknown_people", {})
             self.assertEqual(malformed, store_path.read_bytes())
+
+    def test_thumbnail_service_can_bound_cache_bytes_and_reject_large_sources(self):
+        with TemporaryDirectory() as tmp:
+            first = Path(tmp) / "small-a.png"
+            second = Path(tmp) / "small-b.png"
+            oversized = Path(tmp) / "oversized.png"
+            Image.new("RGB", (32, 32), "red").save(first)
+            Image.new("RGB", (32, 32), "blue").save(second)
+            Image.new("RGB", (64, 64), "green").save(oversized)
+            service = ThumbnailService()
+            service.set_memory_limits(cache_bytes=32 * 32 * 4, source_pixels=32 * 32)
+            self.assertFalse(service.load_qimage(str(first), 32).isNull())
+            self.assertFalse(service.load_qimage(str(second), 32).isNull())
+            self.assertEqual([(str(second), 32)], list(service._qimage_cache))
+            with self.assertRaisesRegex(ValueError, "Small machine decode limit"):
+                service.load_qimage(str(oversized), 32)
 
     def test_thumbnail_service_clear_memory_cache_empties_qimage_cache(self):
         service = ThumbnailService()
@@ -2528,6 +2545,45 @@ class ServiceTests(unittest.TestCase):
 
             (snapshot_dir / "spiece.model").write_text("tokenizer", encoding="utf-8")
             self.assertTrue(service.local_cache_present("siglip", require_text=True))
+
+    def test_model_asset_service_imports_only_pinned_local_siglip_snapshot_atomically(self):
+        from app.services import model_assets
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = SimpleNamespace(cache_dir=root / "managed", base_dir=root)
+            service = ModelAssetService(settings=settings, extra_roots=())
+            revision = HF_MODEL_REVISIONS["siglip"]
+            source_repo = root / "source" / "models--google--siglip-base-patch16-224"
+            snapshot = source_repo / "snapshots" / revision
+            snapshot.mkdir(parents=True)
+            weights = b"synthetic pinned weights"
+            (snapshot / "model.safetensors").write_bytes(weights)
+            for filename, content in (
+                ("config.json", b"{}"),
+                ("preprocessor_config.json", b"{}"),
+                ("tokenizer.json", b"{}"),
+                ("spiece.model", b"fixture tokenizer"),
+            ):
+                (snapshot / filename).write_bytes(content)
+            digest = hashlib.sha256(weights).hexdigest()
+
+            with patch.dict(model_assets.HF_MODEL_FILE_SHA256, {"siglip": {"model.safetensors": digest}}):
+                published = Path(service.import_local_huggingface_cache(root / "source"))
+
+            self.assertEqual(weights, (published / "model.safetensors").read_bytes())
+            self.assertTrue(service.local_cache_present("siglip", require_text=True))
+            self.assertEqual(
+                published.name,
+                (root / "managed/huggingface/hub/models--google--siglip-base-patch16-224/refs/main").read_text(),
+            )
+            self.assertTrue(snapshot.exists())
+
+            (snapshot / "model.safetensors").write_bytes(b"corrupt")
+            with patch.dict(model_assets.HF_MODEL_FILE_SHA256, {"siglip": {"model.safetensors": digest}}):
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    service.import_local_huggingface_cache(root / "source")
+            self.assertEqual(published.name, (published.parent.parent / "refs/main").read_text())
             complete_plan = service.build_download_plan(
                 ["siglip"],
                 generate_cluster_meanings=True,
@@ -2639,6 +2695,23 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(("siglip:text=1",), result.reused)
             self.assertEqual(2, assets.readiness_checks)
             self.assertFalse((root / "cache" / "model_download_locks" / "siglip.lock").exists())
+
+    def test_model_download_reports_activity_until_model_completion_is_verified(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = ModelDownloadService(settings=SimpleNamespace(cache_dir=root / "cache", base_dir=root))
+            service.assets = SimpleNamespace(
+                local_cache_size=lambda _name: 0,
+                model_available_without_download=lambda *_args, **_kwargs: False,
+            )
+            progress = []
+            with patch.object(service, "_load_and_verify", return_value=None):
+                result = service.acquire(
+                    [ModelDownloadItem("siglip")],
+                    progress_callback=lambda value, status: progress.append((value, status)),
+                )
+            self.assertEqual(("siglip:text=0",), result.downloaded)
+            self.assertEqual([-1, 100], [value for value, _status in progress])
 
     def test_model_download_prepares_a_complete_huggingface_snapshot(self):
         with TemporaryDirectory() as tmp:
@@ -3371,6 +3444,173 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(32, config.embedding_batch_size)
         self.assertEqual(32, config.write_batch_images)
         self.assertEqual(8, config.max_decoded_images)
+
+    def test_face_index_performance_config_bounds_small_machine_cpu_work(self):
+        profile = SimpleNamespace(
+            name="small_machine",
+            logical_cpu_count=2,
+            thumbnail_workers=2,
+            embedding_preprocess_workers=2,
+            cpu_batch_size=8,
+        )
+        policy = ExecutionPolicy(
+            "cpu",
+            "cpu",
+            "cpu",
+            "CPUExecutionProvider",
+            "small-machine CPU policy",
+        )
+
+        config = FaceIndexPerformanceConfig.from_performance_profile(profile, policy)
+
+        self.assertEqual(
+            FaceIndexPerformanceConfig(
+                decode_workers=1,
+                quality_workers=1,
+                embedding_batch_size=1,
+                write_batch_images=1,
+                max_decoded_images=1,
+            ),
+            config,
+        )
+
+    def test_small_machine_face_decode_rejects_oversize_before_pixel_conversion(self):
+        class SourceImage:
+            width = 5001
+            height = 5000
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        service = object.__new__(FaceIndexService)
+        service.small_machine_profile = True
+        with patch.object(face_search_module.Image, "open", return_value=SourceImage()), patch.object(
+            face_search_module.ImageOps, "exif_transpose", side_effect=AssertionError("must not convert")
+        ):
+            decoded = service._decode_face_index_image("oversize.jpg", 1, 1)
+
+        self.assertTrue(decoded.too_large)
+        self.assertIsNone(decoded.image)
+
+    def test_small_machine_face_scan_stops_at_safe_boundary_under_memory_pressure(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = []
+            for index in range(3):
+                path = root / f"pressure-{index}.jpg"
+                Image.new("RGB", (32, 32), (index, 10, 20)).save(path)
+                paths.append(str(path))
+            service = FaceIndexService(
+                detection_service=FakeFaceDetectionService(),
+                embedding_service=FakeFaceEmbeddingService(),
+                db_path=root / "faces.sqlite3",
+                performance_profile=SimpleNamespace(name="small_machine"),
+            )
+            with patch.object(face_search_module, "small_machine_memory_pressure", return_value=True):
+                metrics = service.index_paths(paths)
+
+            self.assertTrue(metrics["memory_pressure"])
+            self.assertEqual(1, metrics["images_done"])
+            self.assertEqual(1, service.count_indexed_faces(include_tiny_faces=True))
+
+    def test_small_machine_onnx_session_uses_one_sequential_cpu_thread(self):
+        observed = {}
+
+        class Options:
+            intra_op_num_threads = 0
+            inter_op_num_threads = 0
+            execution_mode = None
+
+        class Runtime:
+            SessionOptions = Options
+            ExecutionMode = SimpleNamespace(ORT_SEQUENTIAL="sequential")
+
+            @staticmethod
+            def InferenceSession(path, **kwargs):
+                observed.update(path=path, kwargs=kwargs)
+                return object()
+
+        with patch.object(face_search_module, "ort", Runtime()):
+            face_search_module._create_onnx_session(Path("model.onnx"), ["CPUExecutionProvider"], small_machine=True)
+
+        options = observed["kwargs"]["sess_options"]
+        self.assertEqual(1, options.intra_op_num_threads)
+        self.assertEqual(1, options.inter_op_num_threads)
+        self.assertEqual("sequential", options.execution_mode)
+
+    def test_face_record_stream_supports_bounded_guided_review_pages(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = []
+            for index in range(3):
+                path = root / f"guided-{index}.jpg"
+                Image.new("RGB", (32, 32), (index, 30, 40)).save(path)
+                paths.append(str(path))
+            service = FaceIndexService(
+                detection_service=FakeFaceDetectionService(),
+                embedding_service=FakeFaceEmbeddingService(),
+                db_path=root / "faces.sqlite3",
+                performance_profile=SimpleNamespace(name="small_machine"),
+            )
+            service.index_paths(paths)
+
+            first_page = service.load_all_records(unlabeled_only=True, limit=2)
+            next_page = service.load_all_records(
+                unlabeled_only=True,
+                after_ref=(first_page[-1].image_path, first_page[-1].face_index),
+                limit=2,
+            )
+
+            self.assertEqual(2, len(first_page))
+            self.assertEqual([paths[2]], [record.image_path for record in next_page])
+
+    def test_small_machine_find_scores_sql_rows_in_bounded_matrix_batches(self):
+        with TemporaryDirectory() as tmp:
+            image_path = Path(tmp) / "faces.jpg"
+            Image.new("RGB", (64, 64), (20, 30, 40)).save(image_path)
+            service = FaceIndexService(
+                detection_service=FakeFaceDetectionService(),
+                embedding_service=FakeFaceEmbeddingService(),
+                db_path=Path(tmp) / "faces.sqlite3",
+                performance_profile=SimpleNamespace(name="small_machine"),
+            )
+            records = [
+                FaceIndexRecord(
+                    str(image_path), index, (0, 0, 32, 32), 0.99,
+                    np.asarray([1.0, float(index) / 1000.0, 0.0], dtype=np.float32),
+                )
+                for index in range(SMALL_MACHINE_FACE_SEARCH_BATCH_ROWS + 3)
+            ]
+            service.save_face_records(
+                records,
+                mtime_ns=image_path.stat().st_mtime_ns,
+                file_size=image_path.stat().st_size,
+                image_width=64,
+                image_height=64,
+                assess_quality=False,
+            )
+            vector_compute = service.clustering_service.vector_compute
+            original = vector_compute.cosine_scores
+            batch_sizes = []
+
+            def track(matrix, query, **kwargs):
+                batch_sizes.append(len(matrix))
+                return original(matrix, query, **kwargs)
+
+            with patch.object(vector_compute, "cosine_scores", side_effect=track):
+                results = service._search_by_embedding(
+                    np.asarray([1.0, 0.0, 0.0], dtype=np.float32),
+                    min_face_score=0.0,
+                    top_k=5,
+                    exclude={(str(image_path), 0)},
+                )
+
+            self.assertEqual(2, len(batch_sizes))
+            self.assertLessEqual(max(batch_sizes), SMALL_MACHINE_FACE_SEARCH_BATCH_ROWS)
+            self.assertEqual(5, len(results))
 
     def test_index_paths_throttles_progress_updates_for_large_skipped_batches(self):
         with TemporaryDirectory() as tmp:
@@ -6380,6 +6620,65 @@ class ServiceTests(unittest.TestCase):
         self.assertIsNone(max_speed.backend_worker_cap)
         self.assertGreaterEqual(max_speed.embedding_memory_cache_size, balanced.embedding_memory_cache_size)
 
+    def test_custom_ram_budget_pauses_before_reaching_target(self):
+        from infra import performance
+
+        with patch.object(performance, "_active_budgets", performance.ResourceBudgets(ram_mib=1024)), patch.object(
+            performance, "resource_usage_bytes", return_value=950 * 1024**2,
+        ), patch.dict(os.environ, {"CLUSTERLENS_WORKER_RAM_MIB": "0"}):
+            self.assertTrue(performance.small_machine_memory_pressure())
+
+    def test_embedding_cache_does_not_reset_on_disk_full(self):
+        from infra import cache as cache_module
+
+        service = CacheService()
+        connection = MagicMock()
+        failure = sqlite3.OperationalError("database or disk is full")
+        failure.sqlite_errorcode = sqlite3.SQLITE_FULL
+        connection.execute.side_effect = failure
+        with patch.object(cache_module.sqlite3, "connect", return_value=connection), patch.object(service, "_reset_corrupt_db") as reset:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "disk is full"):
+                service._connect()
+            reset.assert_not_called()
+
+    def test_custom_thumbnail_budget_prunes_only_rebuildable_previews(self):
+        from app.services import thumbnails
+        from infra.performance import ResourceBudgets
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = ThumbnailService()
+            previews = root / "thumbs"
+            previews.mkdir()
+            original = root / "original.jpg"
+            original.write_bytes(b"keep this photo")
+            older = previews / "older.webp"
+            newer = previews / "newer.webp"
+            settings = SimpleNamespace(thumbnail_cache_dir=previews, thumbnail_cache_max_bytes=2 * 1024**2)
+            with patch.object(service, "settings", settings):
+                older.write_bytes(b"0" * 600_000)
+                newer.write_bytes(b"1" * 600_000)
+                service._record_disk_cache_entry(older, created=True)
+                service._record_disk_cache_entry(newer, created=True)
+                with patch.object(thumbnails, "active_resource_budgets", return_value=ResourceBudgets(thumbnail_mib=1)):
+                    service.prune_cache()
+            self.assertFalse(older.exists())
+            self.assertTrue(newer.exists())
+            self.assertEqual(b"keep this photo", original.read_bytes())
+
+    def test_custom_embedding_disk_budget_preserves_cached_checkpoints(self):
+        from infra import cache as cache_module
+        from infra.performance import ResourceBudgets
+
+        service = CacheService()
+        vector = np.asarray([1, 2, 3], dtype=np.float32)
+        service.put_embedding("finished-budget-test", "/finished.jpg", "fast_preview", vector)
+        with patch.object(cache_module, "active_resource_budgets", return_value=ResourceBudgets(embedding_mib=1)):
+            with self.assertRaisesRegex(ValueError, "embedding cache reached"):
+                service.put_embedding("pending-budget-test", "/pending.jpg", "fast_preview", np.zeros(300_000, np.float32))
+        np.testing.assert_array_equal(service.get_embedding("finished-budget-test"), vector)
+        self.assertIsNone(service.get_embedding("pending-budget-test"))
+
     def test_low_memory_profile_uses_less_cache_and_parallelism_than_balanced(self):
         balanced = select_performance_profile("balanced")
         low_memory = select_performance_profile("low_memory")
@@ -6402,6 +6701,144 @@ class ServiceTests(unittest.TestCase):
         )
 
         self.assertEqual("cosine-kmeans-fast", metrics["backend"])
+
+    def test_small_machine_profile_uses_incremental_global_kmeans(self):
+        service = ClusteringService()
+        rng = np.random.default_rng(42)
+        matrix = rng.normal(size=(129, 8)).astype(np.float32)
+        matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
+        clusters, metrics = service.cluster_prepared(
+            matrix,
+            8,
+            backend="cosine-kmeans",
+            performance_profile="small_machine",
+        )
+        self.assertEqual("minibatch-kmeans-small-machine", metrics["backend"])
+        self.assertEqual(129, sum(len(members) for members in clusters.values()))
+
+    def test_small_machine_pipeline_reuses_cached_backend_and_mmap_index(self):
+        class _EmbeddingService:
+            def __init__(self):
+                self.profiles = []
+                self.model_manager = SimpleNamespace(
+                    static_signature=lambda _model, _onnx: "fast_preview:onnx-cpu-fixture",
+                    execution_policy=SimpleNamespace(
+                        effective_mode="cpu", onnx_provider="CPUExecutionProvider"
+                    ),
+                )
+
+            def embed_paths(self, image_paths, model_name, **_kwargs):
+                _ = model_name
+                self.profiles.append(_kwargs.get("performance_profile"))
+                rng = np.random.default_rng(7)
+                vectors = rng.normal(size=(len(image_paths), 12)).astype(np.float32)
+                vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+                return list(zip(image_paths, vectors)), {
+                    "cache_hits": 0,
+                    "cache_misses": len(image_paths),
+                    "batch_size": 1,
+                    "model_device": "cpu",
+                    "embedding_backend": "onnx",
+                    "onnx_provider": "CPUExecutionProvider",
+                    "skipped_decode": 2,
+                    "skipped_oversize": 1,
+                }
+
+        class _ResultCache:
+            build_result_key = staticmethod(ResultCacheService.build_result_key)
+
+            def __init__(self):
+                self.cached_key = None
+
+            def load(self, key):
+                if self.cached_key is None:
+                    self.cached_key = key
+                if key == self.cached_key:
+                    return {0: [paths[0]], 1: [paths[1]]}, {"clustering_time_s": 1.0}
+                return None
+
+            def save(self, *_args):
+                return None
+
+        class _ClusteringService(ClusteringService):
+            def __init__(self):
+                super().__init__()
+                self.prepare_sources = []
+                self.prepare_profiles = []
+                self.cluster_profiles = []
+
+            def prepare_matrix_with_info(self, embeddings, pca_dim=None, similarity_mode="semantic", performance_profile=None):
+                self.prepare_sources.append(type(embeddings))
+                self.prepare_profiles.append(performance_profile)
+                return super().prepare_matrix_with_info(
+                    embeddings,
+                    pca_dim=pca_dim,
+                    similarity_mode=similarity_mode,
+                    performance_profile=performance_profile,
+                )
+
+            def cluster_prepared(self, *args, **kwargs):
+                self.cluster_profiles.append(kwargs.get("performance_profile"))
+                return super().cluster_prepared(*args, **kwargs)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = []
+            fingerprints = []
+            for index in range(129):
+                path = root / f"{index}.jpg"
+                path.write_bytes(b"fixture")
+                stat = path.stat()
+                paths.append(str(path))
+                fingerprints.append((str(path), stat.st_mtime_ns, stat.st_size))
+
+            index_service = EmbeddingIndexService()
+            index_service.index_dir = root / "indexes"
+            index_service.index_dir.mkdir()
+            clustering_service = _ClusteringService()
+            embedding_service = _EmbeddingService()
+            pipeline = ClusteringPipelineService(
+                embedding_service=embedding_service,
+                clustering_service=clustering_service,
+                embedding_index_service=index_service,
+                result_cache_service=_ResultCache(),
+            )
+            request = ClusteringRequest(
+                directory=str(root),
+                embedding_models=["fast_preview"],
+                num_clusters=8,
+                clustering_backends=["cosine-kmeans", "sklearn"],
+                recursive=True,
+                similarity_mode="semantic",
+                outlier_policy="assign",
+                use_onnx=True,
+                reuse_result_cache=True,
+                source_paths=paths,
+                source_fingerprints=fingerprints,
+                performance_profile="small_machine",
+            )
+
+            first_result, first_metrics = pipeline.run(request)
+            second_result, second_metrics = pipeline.run(request)
+
+            self.assertEqual(129, sum(map(len, first_result.clusters_by_key["fast_preview::semantic::sklearn"].values())))
+            self.assertTrue(first_metrics["backend_cache_hit[fast_preview::semantic::cosine-kmeans]"])
+            self.assertTrue(second_metrics["index_reused[fast_preview]"])
+            self.assertEqual(["small_machine", "small_machine"], embedding_service.profiles)
+            self.assertEqual((2, 1), (first_metrics["skipped_decode"], first_metrics["skipped_oversize"]))
+            self.assertEqual(
+                (2, 1),
+                (
+                    first_result.metrics_by_key["fast_preview::semantic::cosine-kmeans"]["skipped_decode"],
+                    first_result.metrics_by_key["fast_preview::semantic::cosine-kmeans"]["skipped_oversize"],
+                ),
+            )
+            self.assertEqual([np.memmap, np.memmap], clustering_service.prepare_sources)
+            self.assertEqual(["small_machine", "small_machine"], clustering_service.prepare_profiles)
+            self.assertEqual(["small_machine", "small_machine"], clustering_service.cluster_profiles)
+            self.assertEqual([0, 0], [second_result.metrics_by_key[key]["pca_components"] for key in (
+                "fast_preview::semantic::cosine-kmeans", "fast_preview::semantic::sklearn"
+            )])
 
     def test_pipeline_propagates_embedding_execution_policy_to_clustering(self):
         policy = ExecutionPolicy(
@@ -6504,6 +6941,121 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(0.0, metrics["cache_lookup_time_s"])
         self.assertEqual(0, metrics["cache_hits"])
         self.assertEqual(0, metrics["cache_misses"])
+
+    def test_small_machine_embedding_checkpoint_persists_before_progress_cancellation(self):
+        class FakeDevice:
+            type = "cpu"
+
+            def __str__(self):
+                return "cpu"
+
+        class FakeCache:
+            def __init__(self):
+                self.put_batches = []
+
+            def build_embedding_keys(self, image_paths, model_name, signature, *, path_fingerprints=None):
+                _ = (model_name, signature, path_fingerprints)
+                return list(image_paths)
+
+            def get_embeddings_many(self, _keys):
+                return {}
+
+            def put_embeddings_many(self, rows):
+                self.put_batches.append(list(rows))
+
+        class FakeModelManager:
+            device = FakeDevice()
+            execution_policy = SimpleNamespace(
+                effective_mode="cpu", onnx_provider="CPUExecutionProvider", reason="fixture"
+            )
+
+            @staticmethod
+            def get_bundle(model_name, use_onnx=False):
+                return SimpleNamespace(
+                    model_name=model_name,
+                    signature="fixture-signature",
+                    input_mode="tensor",
+                    onnx_session=None,
+                    family="torchvision",
+                    preprocess=None,
+                )
+
+            @staticmethod
+            def suggested_batch_size(_model_name):
+                return 1
+
+        cache = FakeCache()
+        service = EmbeddingService(
+            model_manager=FakeModelManager(),
+            cache_service=cache,
+            performance_profile=select_performance_profile("small_machine"),
+        )
+
+        def cancel_from_progress(_done, _total, stage):
+            if stage.startswith("Embedding images"):
+                raise RuntimeError("cancelled from progress callback")
+
+        with patch.object(
+            service,
+            "_prepare_batch",
+            side_effect=lambda _bundle, items, **_kwargs: (list(items), list(items), 0.0),
+        ), patch.object(
+            service,
+            "_run_model_with_backoff",
+            side_effect=lambda _bundle, items: ([np.asarray([1.0, 0.0], dtype=np.float32) for _ in items], False),
+        ), patch("ml.embeddings.small_machine_memory_pressure", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "cancelled from progress"):
+                service.embed_paths(
+                    ["one.jpg", "two.jpg"],
+                    "fast_preview",
+                    use_cache_lookup=False,
+                    progress_callback=cancel_from_progress,
+                )
+
+        self.assertEqual(1, len(cache.put_batches))
+        self.assertEqual(("one.jpg", "one.jpg", "fast_preview"), cache.put_batches[0][0][:3])
+
+    def test_small_machine_embedding_rejects_oversized_image_before_decode(self):
+        class LargeImage:
+            width = 5001
+            height = 5000
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def convert(self, _mode):
+                raise AssertionError("oversized image must not be decoded")
+
+        with patch("ml.embeddings.Image.open", return_value=LargeImage()):
+            with self.assertRaisesRegex(ValueError, "25,000,000 pixels"):
+                EmbeddingService._load_tensor(
+                    "large.jpg",
+                    lambda image: image,
+                    max_decode_pixels=25_000_000,
+                )
+
+    def test_small_machine_onnx_session_options_bound_cpu_threads(self):
+        from app.services import onnx_models
+
+        class SessionOptions:
+            intra_op_num_threads = 0
+            inter_op_num_threads = 0
+            execution_mode = None
+
+        fake_ort = SimpleNamespace(
+            SessionOptions=SessionOptions,
+            ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL="sequential"),
+        )
+        service = OnnxModelService(performance_profile=select_performance_profile("small_machine"))
+        with patch.object(onnx_models, "ort", fake_ort):
+            options = service._session_options()
+
+        self.assertEqual(1, options.intra_op_num_threads)
+        self.assertEqual(1, options.inter_op_num_threads)
+        self.assertEqual("sequential", options.execution_mode)
 
     def test_embedding_service_enabled_lookup_uses_cache_reads_and_preserves_hit_miss_metrics(self):
         class FakeDevice:
@@ -7043,6 +7595,37 @@ class ServiceTests(unittest.TestCase):
             )
             self.assertEqual("working_set", metrics["source_scope"])
             self.assertEqual(set(paths), set(result.membership_by_image.keys()))
+
+    def test_basic_grouping_sizes_to_readable_photos_and_keeps_weak_matches_out(self):
+        with TemporaryDirectory() as tmp:
+            paths = [str(Path(tmp) / f"{index}.jpg") for index in range(4)]
+            for path in paths:
+                Image.new("RGB", (8, 8)).save(path)
+
+            class PartialEmbeddings(FakeEmbeddingService):
+                def embed_paths(self, image_paths, model_name, progress_callback=None, use_onnx=False, use_cache_lookup=True, path_fingerprints=None):
+                    vectors, metrics = super().embed_paths(
+                        image_paths, model_name, progress_callback, use_onnx, use_cache_lookup, path_fingerprints,
+                    )
+                    return vectors[:3], {**metrics, "skipped_decode": 1}
+
+            pipeline = ClusteringPipelineService(
+                discovery_service=FakeDiscoveryService([]),
+                embedding_service=PartialEmbeddings(),
+                clustering_service=ClusteringService(),
+                embedding_index_service=EmbeddingIndexService(),
+                result_cache_service=ResultCacheService(),
+            )
+            result, metrics = pipeline.run(ClusteringRequest(
+                directory=tmp, embedding_models=["fake"], num_clusters=12,
+                clustering_backends=["cosine-kmeans"], recursive=True, similarity_mode="cosine",
+                outlier_policy="basic_similarity", use_onnx=False, reuse_result_cache=False,
+                source_paths=paths, automatic_grouping=True, generate_cluster_explanations=False,
+            ))
+            groups = result.clusters_by_key["fake::cosine::cosine-kmeans"]
+            self.assertEqual(paths[:2], groups[0])
+            self.assertEqual([paths[2]], groups[-1])
+            self.assertEqual(1, metrics["skipped_decode"])
 
 
 if __name__ == "__main__":

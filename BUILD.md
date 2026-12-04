@@ -1,5 +1,34 @@
 # Build and validation
 
+## Small machine (Linux x86-64)
+
+Use `bash scripts/run.sh --small-machine` for a one-launch override or select **Small machine (CPU only)** in Settings → Performance. Close the running instance before using the launch override because a second launch normally activates that instance. `bash scripts/run.sh --small-machine --check-launch` checks the selected CPU source entry point.
+
+Grouping requires a verified CPU ONNX bundle at `model_assets/fast_preview/` under Data Home or at `build/model_assets/fast_preview/` in the source checkout. On a machine with approved Fast Preview weights, generate the bundle with `.venv/bin/python scripts/export_prod_onnx_assets.py --models fast_preview --preferred-execution-mode cpu`. Keep the generated model and metadata together when transferring the bundle. People uses the Edge model pack in Settings → Face Models or a compatible existing model folder. Check the pack's weight license before installation.
+
+The qualification target is 10,000 photos under a two-core quota, 1.5 GiB for the app and its children, and no swap. The [resource and fixture preflight](scripts/qualify_small_machine_preflight.py) validates a Linux cgroup and 10,000-entry fixture manifest. A passing preflight does not establish that browsing, indexing, grouping, or face scanning passed. Raspberry Pi and a 2 GB minimum remain unqualified until the corresponding hardware and workload runs complete.
+
+To replay the generated browse and index check from the checkout on a Linux system with a user cgroup manager:
+
+```bash
+systemd-run --user --scope --quiet -p CPUQuota=200% -p MemoryMax=1536M -p MemorySwapMax=0 \
+  .venv/bin/python -B scripts/qualify_small_machine_app_workflow.py --report /tmp/clusterlens-small-machine-browse.json
+```
+
+The script creates 10,000 disposable PNGs and opens the production window with an isolated profile. Its report records discovery, indexing, paging, and cgroup memory. Grouping and face inference require separate real-model checks.
+
+To exercise production People scanning, add `--real-model-manifest /approved/manifest.json --fixture-root /approved/photos --model-root /approved/models` to the same command. Use a SHA-256-pinned manifest with 10,000 scan-eligible photos and the Edge face pair. The generated and real scan reports have distinct qualification scope. All-workflow qualification also requires real Fast Preview grouping, restart recovery, and negative cases.
+
+To apply an OS-enforced RAM ceiling, close ClusterLens and launch from a Linux systemd user session:
+
+```bash
+bash scripts/run.sh --hard-ram-mib 1536 --small-machine
+```
+
+Use `--hard-ram-mib` as the first option. Omit `--small-machine` to use the saved preset, including Custom. The cgroup includes child workers. ClusterLens pauses before the managed RAM target when it reaches a checkpoint. The kernel can still terminate a process that hits the hard ceiling between checkpoints.
+
+## Source commands
+
 From a clean checkout with Python 3.11 or 3.12 and `uv` installed:
 
 ```bash
@@ -8,6 +37,16 @@ bash scripts/run.sh
 bash scripts/test.sh
 bash scripts/benchmark.sh
 bash scripts/cli.sh status
+```
+
+The Workspace checkout was validated with CPython 3.12.13 and uv 0.11.32. To use the tools installed under `build/toolchain` from the repository root:
+
+```bash
+export PATH="$PWD/build/toolchain/uv:$PATH"
+export UV_PYTHON="$PWD/build/toolchain/python/bin/python3.12"
+export UV_CACHE_DIR="$PWD/build/uv-cache"
+bash scripts/build.sh
+bash scripts/run.sh --check-launch
 ```
 
 The canonical scripts use the locked dependency graph, including the exact pytest version in the development dependency group; test execution performs no ad-hoc `--with` resolution. Tests and the synthetic benchmark use isolated temporary runtime/settings/bytecode directories; the benchmark uses a fixed seed and reads no user photos or mutable application cache. `scripts/test.sh` also prepends a test-only network guard to `PYTHONPATH`, so spawned Python workers inherit the same external-DNS/non-loopback ban while deterministic localhost servers remain usable. Hugging Face/Transformers offline flags are forced for the complete test process. To benchmark the CUDA runtime instead of the default source interpreter:
@@ -49,7 +88,7 @@ For the dedicated CUDA 12.1 source runtime on Linux x86-64 with Python 3.12:
 
 ```bash
 bash scripts/setup_gpu_runtime.sh
-.venv-gpu-cu121/bin/python scripts/verify_gpu_runtime.py
+bash scripts/run_app_gpu.sh --verify-runtime
 bash scripts/run.sh
 ```
 

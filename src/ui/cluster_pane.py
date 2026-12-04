@@ -1141,21 +1141,22 @@ class ClusterPane(QWidget):
         self.selection_target_changed.emit(None)
 
     def select_default_cluster(self) -> tuple[str, int] | None:
-        for comparison_key in sorted(self._clusters_by_backend.keys()):
-            clusters = self._clusters_by_backend.get(comparison_key, {})
-            if not clusters:
-                continue
-            cluster_id = min(int(value) for value in clusters.keys())
-            selection = (comparison_key, cluster_id)
-            self.prev_selection = selection
-            self._grid_model.set_selected(selection)
-            self._update_preview(selection[0], selection[1])
-            self.recluster_button.setEnabled(True)
-            self.open_gallery_button.setEnabled(True)
-            self.selection_target_changed.emit(self.current_selection_target())
-            return selection
-        self.selection_target_changed.emit(None)
-        return None
+        selection = min(
+            ((key, int(cluster_id)) for key, clusters in self._clusters_by_backend.items()
+             for cluster_id, paths in clusters.items() if paths),
+            key=lambda item: (item[1] == -1, item[0], item[1]),
+            default=None,
+        )
+        if selection is None:
+            self.selection_target_changed.emit(None)
+            return None
+        self.prev_selection = selection
+        self._grid_model.set_selected(selection)
+        self._update_preview(*selection)
+        self.recluster_button.setEnabled(True)
+        self.open_gallery_button.setEnabled(True)
+        self.selection_target_changed.emit(self.current_selection_target())
+        return selection
 
     def on_cluster_selected(self, index: QModelIndex):
         cell = self._grid_model.cell_at(index)

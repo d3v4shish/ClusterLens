@@ -21,6 +21,7 @@ class JobPresentationController(QObject):
         self._footer = footer
         self._last_job_id: int | None = None
         self._pending_terminal_job_id: int | None = None
+        self._origins: frozenset[str] | None = None
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.timeout.connect(self.refresh)
@@ -37,7 +38,7 @@ class JobPresentationController(QObject):
 
     def _on_job_finished(self, job_id: int) -> None:
         job = self._job_manager.get(int(job_id))
-        if job is not None and job.foreground:
+        if job is not None and job.foreground and (self._origins is None or job.origin in self._origins):
             self._pending_terminal_job_id = int(job_id)
         self._schedule_refresh()
 
@@ -54,6 +55,17 @@ class JobPresentationController(QObject):
 
         self._refresh_timer.stop()
         self._footer = None
+
+    def set_origins(self, *origins: str) -> None:
+        """Scope footer progress to work that belongs to the active workspace."""
+        eligible = frozenset(origins)
+        if eligible == self._origins or not self._footer_is_alive():
+            return
+        self._origins = eligible
+        self._pending_terminal_job_id = None
+        self._last_job_id = None
+        self._footer.set_progress(None, "Idle")
+        self.refresh()
 
     @staticmethod
     def _text_for(job: JobState, active_count: int) -> str:
@@ -81,7 +93,7 @@ class JobPresentationController(QObject):
     def refresh(self) -> None:
         if not self._footer_is_alive():
             return
-        job = self._job_manager.most_recent_active(foreground_only=True)
+        job = self._job_manager.most_recent_active(foreground_only=True, origins=self._origins)
         if job is None:
             terminal_job_id = self._pending_terminal_job_id or self._last_job_id
             if terminal_job_id is not None:

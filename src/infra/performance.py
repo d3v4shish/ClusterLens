@@ -3,6 +3,68 @@ from __future__ import annotations
 import ctypes
 import os
 from dataclasses import dataclass, replace
+from pathlib import Path
+
+
+SMALL_MACHINE_PROFILE = "small_machine"
+CUSTOM_PROFILE = "custom"
+CUSTOM_BUDGET_KEYS = (
+    "custom_ram_mib", "custom_cpu_slots", "custom_jobs",
+    "custom_thumbnail_mib", "custom_embedding_mib",
+)
+
+
+@dataclass(frozen=True)
+class ResourceBudgets:
+    ram_mib: int = 0
+    cpu_slots: int = 0
+    jobs: int = 0
+    thumbnail_mib: int = 0
+    embedding_mib: int = 0
+
+
+_active_budgets = ResourceBudgets()
+
+
+def set_active_resource_budgets(budgets: ResourceBudgets) -> None:
+    """Update the desktop process budget used at the next safe checkpoint."""
+    global _active_budgets
+    _active_budgets = budgets
+
+
+def active_resource_budgets() -> ResourceBudgets:
+    return _active_budgets
+
+
+def resource_usage_bytes(root_pid: int) -> int | None:
+    """Sum Linux RSS for the desktop and its children. Shared pages count conservatively."""
+    if not Path("/proc/self/statm").is_file():
+        return None
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    pending = [root_pid]
+    seen = set()
+    pages = 0
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        process = Path("/proc") / str(pid)
+        try:
+            pages += int((process / "statm").read_text().split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        try:
+            for task in (process / "task").iterdir():
+                try:
+                    pending.extend(int(value) for value in (task / "children").read_text().split())
+                except (OSError, ValueError):
+                    continue
+        except OSError:
+            pass
+    return pages * page_size if pages else None
+SMALL_MACHINE_THUMBNAIL_BYTES = 8 * 1024**2
+SMALL_MACHINE_MAX_DECODE_PIXELS = 25_000_000
 
 
 @dataclass(frozen=True)
@@ -60,14 +122,84 @@ def detect_system_resources() -> SystemResources:
     )
 
 
+def _memory_cgroup_paths() -> tuple[Path, ...]:
+    try:
+        groups = Path("/proc/self/cgroup").read_text().splitlines()
+        relative = next(line[3:] for line in groups if line.startswith("0::"))
+    except (OSError, StopIteration):
+        return ()
+    root = Path("/sys/fs/cgroup")
+    group = root / relative.lstrip("/")
+    return tuple(path for path in (group, *group.parents) if path == root or root in path.parents)
+
+
+def linux_memory_ceiling_bytes() -> int | None:
+    """Return the tightest visible cgroup ceiling, including inherited limits."""
+    limits = []
+    for path in _memory_cgroup_paths():
+        try:
+            limits.append(int((path / "memory.max").read_text().strip()))
+        except (OSError, ValueError):
+            continue
+    return min(limits, default=None)
+
+
+def small_machine_memory_pressure() -> bool:
+    """Check physical and cgroup memory headroom before starting another batch."""
+    reserve = 192 * 1024**2
+    budget_mib = int(os.environ.get("CLUSTERLENS_WORKER_RAM_MIB", "0")) or _active_budgets.ram_mib
+    if budget_mib:
+        usage = resource_usage_bytes(int(os.environ.get("CLUSTERLENS_BUDGET_OWNER_PID", str(os.getpid()))))
+        limit = budget_mib * 1024**2
+        if usage is not None and usage >= limit - min(reserve, limit // 10):
+            return True
+    resources = detect_system_resources()
+    if resources.total_memory_bytes and resources.available_memory_bytes < reserve:
+        return True
+    for current in _memory_cgroup_paths():
+        try:
+            limit = (current / "memory.max").read_text().strip()
+            if limit == "max":
+                continue
+            usage = int((current / "memory.current").read_text())
+            try:
+                statistics = dict(line.split() for line in (current / "memory.stat").read_text().splitlines())
+                usage -= int(statistics.get("inactive_file", "0"))
+            except (OSError, ValueError):
+                pass
+            if int(limit) - max(0, usage) < reserve:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def select_performance_profile(profile_name: str | None, resources: SystemResources | None = None) -> PerformanceProfile:
     resources = resources or detect_system_resources()
     profile = str(profile_name or "balanced").strip().lower()
-    if profile not in {"low_memory", "balanced", "max_speed"}:
+    if profile not in {SMALL_MACHINE_PROFILE, CUSTOM_PROFILE, "low_memory", "balanced", "max_speed"}:
         profile = "balanced"
 
     logical = max(1, int(resources.logical_cpu_count))
     available_gb = max(1.0, float(resources.available_memory_bytes or resources.total_memory_bytes or 0) / (1024**3))
+
+    if profile in {SMALL_MACHINE_PROFILE, CUSTOM_PROFILE}:
+        return PerformanceProfile(
+            name=profile,
+            logical_cpu_count=min(2, logical),
+            total_memory_bytes=resources.total_memory_bytes,
+            available_memory_bytes=resources.available_memory_bytes,
+            thumbnail_workers=1,
+            thumbnail_prefetch_rows=1,
+            embedding_preprocess_workers=1,
+            embedding_memory_cache_size=64,
+            qimage_cache_size=32,
+            pixmap_cache_size=32,
+            backend_worker_cap=1,
+            cpu_batch_size=1,
+            gpu_batch_size=1,
+            vram_headroom_mb=1536,
+        )
 
     if profile == "low_memory":
         return PerformanceProfile(
@@ -133,6 +265,8 @@ def apply_performance_overrides(
     thumbnail_prefetch_rows: int | None = None,
     vram_headroom_mb: int | None = None,
 ) -> PerformanceProfile:
+    if profile.name in {SMALL_MACHINE_PROFILE, CUSTOM_PROFILE}:
+        return profile
     values: dict[str, int] = {}
     if cpu_batch_size is not None:
         values["cpu_batch_size"] = max(1, min(512, int(cpu_batch_size)))

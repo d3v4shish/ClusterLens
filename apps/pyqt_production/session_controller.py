@@ -317,6 +317,14 @@ class ClusteringSessionController(QObject):
         environment.insert("IMAGE_CLUSTERING_APP_DIR", str(self.runtime_layout.root))
         environment.insert("IMAGE_CLUSTERING_MODEL_ASSETS_DIR", str(self.runtime_layout.model_assets_dir))
         environment.insert("PYTHONUNBUFFERED", "1")
+        budgets = getattr(self, "resource_budgets", None)
+        if budgets is not None and budgets.ram_mib:
+            environment.insert("CLUSTERLENS_WORKER_RAM_MIB", str(budgets.ram_mib))
+            environment.insert("CLUSTERLENS_BUDGET_OWNER_PID", str(os.getpid()))
+            environment.insert("CLUSTERLENS_WORKER_EMBEDDING_MIB", str(budgets.embedding_mib))
+        if self._request is not None and self._request.performance_profile == "small_machine":
+            for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+                environment.insert(variable, "1")
         for key, value in os.environ.items():
             if key.startswith("QT_") or key in {"PATH", "PYTHONPATH"}:
                 environment.insert(key, value)

@@ -162,6 +162,12 @@ class UiUxAcceptanceTests(unittest.TestCase):
             self.assertFalse(incomplete["valid"])
             self.assertEqual("second", incomplete["missing_from_traversal"][0]["name"])
 
+            changing_label = _focus_validation(
+                [{"class": "QPushButton", "name": "groupPhotosButton", "text": "Group 3 photos", "accessible_name": ""}],
+                [{"class": "QPushButton", "name": "groupPhotosButton", "text": "Group photos", "accessible_name": ""}],
+            )
+            self.assertTrue(changing_label["valid"])
+
             coverage = _coverage_validation(("library", "people", "tools"), ("library", "tools"))
             self.assertFalse(coverage["valid"])
             self.assertEqual(["people"], coverage["missing"])
@@ -187,6 +193,33 @@ class UiUxAcceptanceTests(unittest.TestCase):
             self.assertEqual("selected_cluster_text", contrast["pairs"][0]["locator"])
         finally:
             owner.close()
+
+    def test_advanced_backend_focus_remains_reachable_after_scrolling(self):
+        from ui.mode_panes import ClusteringOptionsPane
+
+        pane = ClusteringOptionsPane(option_scope="production")
+        pane.resize(900, 600)
+        pane.show()
+        self.addCleanup(self._close_widget, pane)
+        tab_index = pane.technical_panel.indexOf(pane.technical_panel.widget(1))
+        pane.technical_panel.setCurrentIndex(tab_index)
+        APP.processEvents()
+        scroll_area = pane.technical_panel.currentWidget()
+        hdbscan = pane.backend_checkboxes["hdbscan"]
+        graph = pane.backend_checkboxes["graph"]
+        scroll_area.ensureWidgetVisible(hdbscan)
+        APP.processEvents()
+
+        hdbscan.setFocus(Qt.FocusReason.OtherFocusReason)
+        APP.processEvents()
+        self.assertIs(APP.focusWidget(), hdbscan)
+        QTest.keyClick(hdbscan, Qt.Key.Key_Tab)
+        APP.processEvents()
+        self.assertIs(APP.focusWidget(), graph)
+        QTest.keyClick(graph, Qt.Key.Key_Backtab)
+        APP.processEvents()
+        self.assertIs(APP.focusWidget(), hdbscan)
+        pane.close()
 
     def test_people_routes_have_named_reachable_keyboard_controls(self):
         from scripts.verify_ui_redesign import _focus_entry, _focusable_controls
@@ -285,15 +318,134 @@ class UiUxAcceptanceTests(unittest.TestCase):
             self.assertIs(window.settings_button, window.runtime_badge.nextInFocusChain())
             window.source_pane.set_active_roots((tmp,))
             window.set_active_workspace("clustering")
-            window.set_clustering_mode("advanced")
+            self.assertFalse(window.organize_options_button.isHidden())
+            self.assertEqual("Options", window.organize_options_button.text())
+            window.organize_options_button.click()
+            APP.processEvents()
             self.assertTrue(window.organize_workspace_button.isChecked())
-            self.assertFalse(window.mode_selector.isHidden())
+            self.assertTrue(window.mode_selector.isHidden())
+            self.assertEqual("advanced", window._clustering_mode)
+            self.assertEqual("Options", window.organize_options_button.text())
+            self.assertTrue(window.organize_basic_action.isVisible())
+            window.organize_basic_action.trigger()
+            self.assertEqual("basic", window._clustering_mode)
             self.assertTrue(all(widget.isHidden() for widget in (
                 window.source_toggle,
                 window.controls_toggle,
                 window.details_toggle,
             )))
             self._close_widget(window)
+
+    def test_advanced_organize_keeps_photos_and_grouping_available_with_collapsed_options(self):
+        from apps.pyqt_production.app import ProductionClusterApp
+        from PIL import Image
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Pictures"
+            other_folder = Path(tmp) / "More pictures"
+            folder.mkdir()
+            other_folder.mkdir()
+            photos = [str(folder / f"{index}.jpg") for index in range(2)]
+            other_photo = str(other_folder / "outside.jpg")
+            for path in [*photos, other_photo]:
+                Image.new("RGB", (8, 8)).save(path)
+            window = ProductionClusterApp(activate_runtime_root("AdvancedOrganizeControlsTest"))
+            try:
+                window.source_pane.set_active_roots((str(folder), str(other_folder)))
+                window.set_active_workspace("clustering")
+                window.show()
+                window.organize_options_button.click()
+                self.assertIs(window.clustering_gallery_stack.currentWidget(), window.photo_gallery)
+                self._wait_for(lambda: set(window.photo_gallery.selected_or_all_paths()) == {*photos, other_photo})
+                window._readiness_clustering_models = ("siglip",)
+                with patch.object(window, "_begin_startup_readiness_check") as refresh:
+                    preset = window.clustering_pane.preset_combo
+                    preset.setCurrentIndex(preset.findData("fast_preview"))
+                    self._wait_for(lambda: refresh.called)
+                    refresh.assert_called_once_with(clustering_models=("fast_preview",))
+                backends = window.clustering_pane.backend_checkboxes
+                backends["hdbscan"].setChecked(True)
+                backends["cosine-kmeans"].setChecked(False)
+                window.clustering_pane.recursive_checkbox.setChecked(False)
+                window._startup_readiness_report = SimpleNamespace(
+                    clustering_ready=True, clustering_models=("fast_preview",), clustering_message="Ready.",
+                    execution_policy=SimpleNamespace(cuda_required_unavailable=False),
+                    face_ready=False, face_message="",
+                )
+                window._apply_startup_workflow_gate()
+                window.clustering_pane.hide_requested.emit()
+                window.cluster_pane.hide_requested.emit()
+                self.assertTrue(window.clustering_pane.isHidden())
+                self.assertTrue(window.advanced_group_button.isVisible())
+                self.assertTrue(window.advanced_group_button.isEnabled())
+                picker = window.organize_folder_picker
+                self.assertTrue(picker.isVisible())
+                self.assertEqual("", picker.currentData())
+                picker.setCurrentIndex(picker.findData(str(folder)))
+                window.tags_pane.set_filter(["saved tag"], "All")
+                self.assertEqual(["saved tag"], window.tags_pane.selected_filter_tags())
+                with patch.object(window, "_start_request_preflight") as start:
+                    window.advanced_group_button.click()
+                    request = start.call_args.args[0]
+                    self.assertEqual(["fast_preview"], request.embedding_models)
+                    self.assertEqual(8, request.num_clusters)
+                    self.assertEqual(["hdbscan"], request.clustering_backends)
+                    self.assertFalse(request.recursive)
+                    self.assertFalse(request.automatic_grouping)
+                    self.assertEqual([str(folder)], request.source_roots)
+                    self.assertEqual([], request.tag_filter)
+                    self.assertCountEqual((str(folder), str(other_folder)), window.source_pane.active_scope.roots)
+                    window._run_tag_filter_from_tags_workspace(["saved tag"], "All")
+                    tag_request = start.call_args.args[0]
+                    self.assertCountEqual([str(folder), str(other_folder)], tag_request.source_roots)
+                    self.assertEqual(["saved tag"], tag_request.tag_filter)
+                    window._run_saved_clustering_filter({"tags": ["saved tag"]})
+                    self.assertEqual(["saved tag"], start.call_args.args[0].tag_filter)
+                with (
+                    patch.object(window, "_confirm_large_folder_if_needed", return_value=True),
+                    patch.object(window, "_prepare_request_model_downloads", side_effect=lambda prepared: prepared),
+                    patch.object(window, "_start_request_with_assets", return_value=True) as start_worker,
+                ):
+                    window._start_request_preflight(request)
+                    self._wait_for(lambda: start_worker.called)
+                    self.assertEqual(photos, start_worker.call_args.args[0].source_paths)
+                window._set_running_state(False)
+                window._on_clustering_progress(40, "Fixture analysis")
+                self.assertTrue(window.photo_gallery.grouping_progress.isVisible())
+                self.assertTrue(window.photo_gallery.cancel_grouping_button.isVisible())
+                key = "fast_preview::semantic::cosine-kmeans"
+                window.cluster_data = {key: {-1: [photos[1]], 0: [photos[0]]}}
+                window.cluster_pane.update_clusters(window.cluster_data)
+                selection = window.cluster_pane.select_default_cluster()
+                self.assertEqual((key, 0), selection)
+                window.update_gallery(*selection)
+                self.assertIs(window.clustering_gallery_stack.currentWidget(), window.gallery_pane)
+                self.assertTrue(window.photo_gallery.cancel_grouping_button.isVisible())
+                self.assertTrue(window.organize_groups_action.isVisible())
+                window.organize_groups_action.trigger()
+                self.assertTrue(window.cluster_right_splitter.isVisible())
+                self.assertTrue(window.organize_options_button.isVisible())
+                window.organize_options_button.click()
+                self.assertTrue(window.clustering_pane.isVisible())
+                window.photo_gallery.set_grouping_stage("")
+                self.assertTrue(window.photo_gallery.back_to_folder_button.isVisible())
+                window.photo_gallery.back_to_folder_button.click()
+                self.assertIs(window.clustering_gallery_stack.currentWidget(), window.photo_gallery)
+                self.assertEqual("advanced", window._clustering_mode)
+                for path in photos:
+                    Path(path).unlink()
+                folder.rmdir()
+                window._start_request_preflight(request)
+                self._wait_for(lambda: "Folder unavailable" in window.photo_gallery.grouping_detail.toolTip())
+                window._apply_photo_folder_availability((str(folder),), rediscover=False)
+                self.assertEqual(str(folder), picker.currentData())
+                self.assertIn("unavailable", picker.currentText())
+                self.assertIn("Folder unavailable", window.photo_gallery.grouping_detail.toolTip())
+                self.assertFalse(window.advanced_group_button.isEnabled())
+                picker.setCurrentIndex(picker.findData(""))
+                self.assertTrue(window.advanced_group_button.isEnabled())
+            finally:
+                self._close_widget(window)
 
     def test_four_workspace_shell_exposes_contextual_sections(self):
         from apps.pyqt_production.app import ProductionClusterApp
@@ -309,75 +461,53 @@ class UiUxAcceptanceTests(unittest.TestCase):
             window.source_pane.set_active_roots((tmp,))
 
             window.set_active_workspace("library")
+            window.resize(1280, 720)
             window.show()
             APP.processEvents()
-            self.assertEqual(["Timeline", "All Photos", "Search", "Albums"], sections(window))
+            self.assertEqual(["All Photos", "Timeline", "Search"], sections(window))
             window.workspace_subnav.setFocus(Qt.FocusReason.OtherFocusReason)
             QTest.keyClick(window.workspace_subnav, Qt.Key.Key_Tab)
             self.assertIsNot(window.workspace_subnav, window.focusWidget())
             QTest.keyClick(window.focusWidget(), Qt.Key.Key_Backtab)
             self.assertIs(window.workspace_subnav, window.focusWidget())
-            window.set_active_workspace("organize")
-            self.assertEqual(["Photos", "Tags", "Context"], sections(window))
-            window.set_active_workspace("people_cleanup")
-            self.assertEqual(
-                ["People", "All Faces", "Unnamed", "Detect", "Review", "Review && Name", "Find", "Manage"],
-                sections(window),
-            )
-            review_index = sections(window).index("Review")
-            review_name_index = sections(window).index("Review && Name")
-            self.assertIn("pending automatic name proposals", window.workspace_subnav.tabToolTip(review_index))
-            self.assertIn("durable names", window.workspace_subnav.tabToolTip(review_name_index))
-
-            window.workspace_subnav.setCurrentIndex(sections(window).index("All Faces"))
-            self._wait_for(lambda: window.faces_pane is not None)
+            window.workspace_subnav.setCurrentIndex(sections(window).index("Timeline"))
+            window.library_pane.search_field.setText("portrait")
+            window.library_pane.search_button.click()
+            self.assertIs(window.library_pane.tabs.currentWidget(), window.library_pane.search_page)
+            self.assertEqual("Search", sections(window)[window.workspace_subnav.currentIndex()])
+            self._wait_for(lambda: window.library_pane._search_matches is not None)
             window.workspace_subnav.setFocus()
-            QTest.keyClick(window.workspace_subnav, Qt.Key.Key_Right)
-            APP.processEvents()
-            self.assertEqual("Unnamed", window.workspace_subnav.tabText(window.workspace_subnav.currentIndex()))
-            self.assertEqual("unlabeled", window.faces_pane.face_album_label_filter_combo.currentData())
+            QTest.keyClick(window.workspace_subnav, Qt.Key.Key_Left)
+            QTest.keyClick(window.workspace_subnav, Qt.Key.Key_Left)
+            self.assertIs(window.library_pane.tabs.currentWidget(), window.library_pane.all_photos_page)
+            window.set_active_workspace("organize")
+            self.assertEqual(["Photos", "Tags", "Descriptions"], sections(window))
+            window.set_active_workspace("people_cleanup")
+            self.assertEqual(["People", "Review", "Find"], sections(window))
+            self.assertEqual("Review", window.workspace_subnav.tabText(window.workspace_subnav.currentIndex()))
+            self.assertTrue(window.people_options.isVisible())
 
-            window.workspace_subnav.setCurrentIndex(sections(window).index("Find"))
-            APP.processEvents()
+            def option(text):
+                window._populate_people_options()
+                return next(action for action in window.people_options_menu.actions() if action.text() == text)
+
+            option("Inspect detections").trigger()
             self.assertEqual("faces", window._active_workspace)
-            self.assertEqual("find", window.faces_pane._current_people_section())
-            window.workspace_subnav.setCurrentIndex(sections(window).index("People"))
-            APP.processEvents()
-            self.assertEqual("names", window._active_workspace)
-            window.workspace_subnav.setCurrentIndex(sections(window).index("Review"))
-            APP.processEvents()
-            self.assertEqual("people_cleanup", window._active_workspace)
-
-            window.workspace_subnav.setCurrentIndex(sections(window).index("Review && Name"))
-            self._wait_for(lambda: window.faces_pane is not None)
-            self.assertEqual("Folder Review", window.faces_pane.tabs.tabText(window.faces_pane.tabs.currentIndex()))
-            self.assertEqual("Review && Name", window.faces_pane.face_library_tabs.tabText(window.faces_pane.face_library_tabs.currentIndex()))
-            window.faces_pane.face_library_tabs.setCurrentIndex(0)
-            APP.processEvents()
-            self.assertEqual("Detect", window.workspace_subnav.tabText(window.workspace_subnav.currentIndex()))
-
-            window.workspace_subnav.setCurrentIndex(sections(window).index("Unnamed"))
-            APP.processEvents()
-            self.assertEqual("unlabeled", window.faces_pane.face_album_label_filter_combo.currentData())
-            window.faces_pane.face_album_label_filter_combo.setCurrentIndex(
-                window.faces_pane.face_album_label_filter_combo.findData("all")
-            )
-            APP.processEvents()
-            self.assertEqual("All Faces", window.workspace_subnav.tabText(window.workspace_subnav.currentIndex()))
-
-            window.workspace_subnav.setCurrentIndex(sections(window).index("Manage"))
-            self.assertEqual("Identities", window.faces_pane.tabs.tabText(window.faces_pane.tabs.currentIndex()))
-
-            handoff_photo = Path(tmp) / "handoff.jpg"
-            handoff_photo.write_bytes(b"fixture")
-            scan_calls: list[bool] = []
-            window.faces_pane._scan_face_folder = lambda: scan_calls.append(True)  # type: ignore[method-assign]
-            window._review_photo_set_in_faces([str(handoff_photo)])
-            APP.processEvents()
-            self.assertEqual("Detect", window.workspace_subnav.tabText(window.workspace_subnav.currentIndex()))
+            try:
+                self._wait_for(lambda: window.faces_pane is not None)
+            except AssertionError:
+                self.fail(str([(job.label, job.status, job.error) for job in window.job_manager.history()]))
             self.assertEqual("detect", window.faces_pane._current_people_section())
-            self.assertEqual((str(handoff_photo),), window.faces_pane._explicit_review_scope_paths)
-            self.assertEqual([], scan_calls)
+            window.workspace_subnav.setCurrentIndex(sections(window).index("People"))
+            option("Unnamed faces").trigger()
+            self.assertEqual("unlabeled", window.faces_pane.face_album_label_filter_combo.currentData())
+            window.workspace_subnav.setCurrentIndex(sections(window).index("Find"))
+            self.assertEqual("find", window.faces_pane._current_people_section())
+            window.workspace_subnav.setFocus()
+            QTest.keyClick(window.workspace_subnav, Qt.Key.Key_Left)
+            self.assertEqual("Review", window.workspace_subnav.tabText(window.workspace_subnav.currentIndex()))
+            option("Review name suggestions").trigger()
+            self.assertEqual("people_cleanup", window._active_workspace)
 
             window.set_active_workspace("tools")
             self.assertEqual(["Duplicates", "Rename && Metadata", "Recovery"], sections(window))
@@ -385,6 +515,195 @@ class UiUxAcceptanceTests(unittest.TestCase):
             self.assertEqual("Tools", window.library_pane.workspace_title.text())
             self.assertTrue(window.tools_workspace_button.isChecked())
             self._close_widget(window)
+
+    def test_people_opt_in_resumes_when_models_are_ready_and_limits_refresh_to_approved_folders(self):
+        from PIL import Image
+        from threading import Event
+
+        from infra.cancel import Cancelled
+
+        from apps.pyqt_production.app import ProductionClusterApp
+        from app.services.face_search import FaceIndexService
+        from infra.runtime import ExecutionPolicy
+
+        runtime = Path(self._runtime_root_fixture.name)
+        first, second = (runtime / name for name in ("first-photos", "second-photos"))
+        for folder in (first, second):
+            folder.mkdir()
+            Image.new("RGB", (80, 80), "white").save(folder / "test.png")
+        window = ProductionClusterApp(activate_runtime_root("UiPeopleScanConsent"))
+        self.addCleanup(self._close_widget, window)
+        workflow = window.people_workflow
+        from dataclasses import replace
+        window.system_resources = replace(window.system_resources, available_memory_bytes=4 * 1024**3)
+        scans: list[tuple[str, ...]] = []
+
+        def scan(paths, *, progress_callback, cancel_check):
+            scans.append(tuple(paths))
+            progress_callback(100, "1/1 images, faces=0")
+            return {"images_done": len(paths), "images_total": len(paths), "faces_indexed": 0}
+
+        policy = ExecutionPolicy(preferred_mode="cpu")
+        report = SimpleNamespace(
+            face_ready=False, face_message="Install FaceNet.", execution_policy=policy,
+            face_detector_id="mtcnn_builtin", face_embedder_id="vggface2_builtin",
+        )
+        with patch.object(window, "_begin_startup_readiness_check"), patch.object(FaceIndexService, "index_paths", side_effect=scan):
+            window.source_pane.set_active_roots((str(first),))
+            window._activate_people_task("people")
+            window.show()
+            self._wait_for(lambda: len(workflow._paths) == 1)
+            window._startup_readiness_report = report
+            workflow.refresh_view()
+            self.assertTrue(workflow.existing_models.isVisible())
+            self.assertIn("font-weight: 700", workflow.summary.styleSheet())
+            with patch("apps.pyqt_production.people_workflow.confirmBox", return_value=True) as approved:
+                workflow.primary.click()
+                approved.assert_called_once()
+            self.assertEqual([], scans)
+            report.face_ready = True
+            workflow.maybe_scan()
+            self._wait_for(lambda: len(scans) == 1 and workflow._scan_job is None)
+            self.assertIn("No faces found.", workflow.summary.text())
+            self.assertIn(str(first), window.settings_store.value("workspace/face_scan_consent_v1"))
+
+            scanning = Event()
+
+            def wait_for_stop(_paths, *, progress_callback, cancel_check):
+                progress_callback(37, "176/480 images, indexed 308 face(s), writing durable batches [CUDA ONNX · decode 8]")
+                scanning.set()
+                deadline = time.monotonic() + 5.0
+                while not cancel_check() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if cancel_check():
+                    raise Cancelled()
+                raise AssertionError("Stop was not forwarded to the face scan")
+
+            with patch.object(FaceIndexService, "index_paths", side_effect=wait_for_stop):
+                workflow.request_scan()
+                self._wait_for(scanning.is_set)
+                self._wait_for(lambda: workflow.summary.text() == "Scanning 176 of 480 photos · 308 faces found · GPU")
+                self.assertTrue(workflow.stop.isVisible())
+                self.assertEqual(workflow.summary.geometry().center().y(), workflow.stop.geometry().center().y())
+                workflow.stop.click()
+                self._wait_for(lambda: workflow._scan_job is None)
+                self.assertEqual("Continue scan", workflow.primary.text())
+                self.assertIn("Completed scans are saved", workflow.summary.text())
+            workflow.primary.click()
+            self._wait_for(lambda: len(scans) == 2 and workflow._scan_job is None)
+
+            window.source_pane.set_active_roots((str(first), str(second)))
+            self._wait_for(lambda: len(scans) == 3 and workflow._scan_job is None)
+            self.assertEqual([(str(first / "test.png"),)] * 3, scans)
+            window._populate_people_options()
+            next(a for a in window.people_options_menu.actions() if a.text() == "Pause automatic scans").trigger()
+            self.assertEqual("Continue scan", workflow.primary.text())
+            workflow.maybe_scan()
+            self.assertIsNone(workflow._scan_job)
+
+            # Resume one folder on a constrained CPU. No inference runs until the
+            # user accepts the exact candidate count.
+            window.source_pane.set_active_roots((str(first),))
+            self._wait_for(lambda: len(workflow._paths) == 1)
+            window.system_resources = replace(window.system_resources, available_memory_bytes=256 * 1024**2)
+            workflow.primary.click()
+            self._wait_for(lambda: workflow._cpu_pending is not None and workflow._scan_job is None)
+            self.assertEqual("Scan 1 photo on CPU", workflow.primary.text())
+            self.assertEqual(3, len(scans))
+            workflow.primary.click()
+            self._wait_for(lambda: len(scans) == 4 and workflow._scan_job is None)
+        self._close_widget(window)
+
+    def test_small_machine_scan_confirmation_does_not_create_automatic_consent(self):
+        from apps.pyqt_production.app import ProductionClusterApp
+        from app.path_scope import PathScope
+
+        photo_root = Path(self._runtime_root_fixture.name) / "manual-photos"
+        photo_root.mkdir()
+        window = ProductionClusterApp(activate_runtime_root("UiSmallMachinePeopleConsent"))
+        self.addCleanup(self._close_widget, window)
+        workflow = window.people_workflow
+        window.performance_profile = SimpleNamespace(name="small_machine")
+        window.source_pane.set_active_roots((str(photo_root),))
+        scope = PathScope((str(photo_root),))
+        workflow._scope = scope
+        workflow._consent = {"/previously-approved": "approved"}
+        consent_key = "workspace/face_scan_consent_v1"
+        window.settings_store.setValue(consent_key, json.dumps(workflow._consent, sort_keys=True))
+        with patch("apps.pyqt_production.people_workflow.confirmBox", return_value=True) as confirmation, patch.object(
+            workflow, "maybe_scan"
+        ) as start_scan:
+            workflow.request_scan()
+
+        self.assertIn("once", confirmation.call_args.args[0])
+        self.assertEqual(scope, workflow._manual_scan_scope)
+        self.assertEqual({"/previously-approved": "approved"}, json.loads(window.settings_store.value(consent_key)))
+        start_scan.assert_called_once_with(foreground=True)
+
+    def test_saved_face_counts_guide_review_without_a_scan_or_model_install(self):
+        import sqlite3
+        from apps.pyqt_production.app import ProductionClusterApp
+
+        runtime = Path(self._runtime_root_fixture.name)
+        folder = runtime / "photos"
+        folder.mkdir()
+        database = runtime / "saved.db"
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE face_index(image_path TEXT, face_index INTEGER, hidden INTEGER)")
+            db.execute("CREATE TABLE face_labels(image_path TEXT, face_index INTEGER, person_name TEXT)")
+            db.executemany("INSERT INTO face_index VALUES (?, 0, 0)", [(str(folder / "a.jpg"),), ("/outside.jpg",)])
+        window = ProductionClusterApp(activate_runtime_root("SavedReviewHome"))
+        self.addCleanup(self._close_widget, window)
+        window.source_pane.set_active_roots((str(folder),))
+        window.set_active_workspace("names")
+        self._wait_for(lambda: window.names_pane is not None)
+        workflow = window.people_workflow
+        with patch.object(window.face_service_global, "db_path", database):
+            workflow.invalidate_saved_counts()
+            self._wait_for(lambda: workflow.primary.text() == "Review 1 unnamed face")
+            self.assertIsNone(workflow._scan_job)
+            self.assertEqual({}, workflow._consent)
+            with patch.object(window, "_activate_people_task") as activate:
+                workflow.primary.click()
+                activate.assert_called_once_with("review_name")
+        self._close_widget(window)
+
+    def test_add_folder_and_workflow_download_progress_follow_the_visible_workspace(self):
+        from apps.pyqt_production.app import ProductionClusterApp
+
+        runtime = Path(self._runtime_root_fixture.name)
+        first, second = runtime / "first", runtime / "second"
+        first.mkdir()
+        second.mkdir()
+        window = ProductionClusterApp(activate_runtime_root("FolderAndModelProgress"))
+        self.addCleanup(self._close_widget, window)
+        window.source_pane.set_active_roots((str(first),))
+        window.set_active_workspace("clustering")
+        window.show()
+        with patch("apps.pyqt_production.app.QFileDialog.getExistingDirectory", return_value=str(second)):
+            window.add_folder_button.click()
+        self.assertEqual((str(first),), window.source_pane.active_roots)
+        self.assertEqual("1 to add · 0 to remove", window.source_pane.draft_summary_label.text())
+        window.source_pane.apply_draft_button.click()
+        self.assertEqual({str(first), str(second)}, set(window.source_pane.active_scope.roots))
+        self.assertEqual("clustering", window._active_workspace)
+        window._edit_active_roots()
+        window.source_pane.select_root(str(first))
+        window.source_pane.remove_scope_button.click()
+        self.assertEqual("0 to add · 1 to remove", window.source_pane.draft_summary_label.text())
+        self.assertEqual({str(first), str(second)}, set(window.source_pane.active_scope.roots))
+        window.source_pane.discard_draft_button.click()
+        self.assertFalse(window.source_pane.has_dirty_draft)
+        job = window.job_manager.register_job("Installing face inference pack", origin="Settings")
+        self.assertFalse(window.task_download_progress.isVisible())
+        window.set_active_workspace("people")
+        self.assertTrue(window.task_download_progress.isVisible())
+        self.assertEqual(0, window.task_download_progress.maximum())
+        window.job_manager.update(job, progress=47, text="Receiving model weights")
+        self.assertEqual((47, 100), (window.task_download_progress.value(), window.task_download_progress.maximum()))
+        window.job_manager.finish(job, "failed")
+        self.assertFalse(window.task_download_progress.isVisible())
+        self._close_widget(window)
 
     def test_people_workspace_state_persists_through_production_reconstruction(self):
         from apps.pyqt_production.app import ProductionClusterApp
@@ -635,7 +954,7 @@ else:
             shortcuts["Ctrl+F"].activated.emit()
             APP.processEvents()
             self.assertTrue(window.library_workspace_button.isChecked())
-            self.assertEqual("Search", window.workspace_subnav.tabText(window.workspace_subnav.currentIndex()))
+            self.assertEqual("All Photos", window.workspace_subnav.tabText(window.workspace_subnav.currentIndex()))
             self.assertIs(window.library_pane.search_field, window.focusWidget())
             self._close_widget(window)
             APP.processEvents()
@@ -717,6 +1036,105 @@ else:
             finally:
                 if window.theme_manager is not None:
                     window.theme_manager.set_text_scale(100, persist=False)
+                self._close_widget(window)
+
+    def test_photo_folder_controls_share_the_workspace_navigation_row(self):
+        from apps.pyqt_production.app import ProductionClusterApp
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Pictures"
+            folder.mkdir()
+            window = ProductionClusterApp(activate_runtime_root("CompactPhotoFoldersTest"))
+            try:
+                window.theme_manager.set_text_scale(100, persist=False)
+                window.apply_screen_geometry_constraints((1662, 900))
+                window.resize(1662, 900)
+                window.source_pane.set_active_roots((str(folder),))
+                window.set_active_workspace("library")
+                window.show()
+                APP.processEvents()
+
+                row = window.workspace_subnav_row
+                self.assertEqual("Pictures", window.scope_summary_label.text())
+                self.assertEqual(str(folder), window.scope_summary_label.toolTip())
+                for control in (window.scope_summary_label, window.add_folder_button, window.edit_roots_button):
+                    self.assertTrue(control.isVisible())
+                    self.assertEqual(window.workspace_subnav.y(), control.mapTo(row, control.rect().topLeft()).y())
+            finally:
+                self._close_widget(window)
+
+    def test_performance_profile_badge_reflects_active_mode_and_opens_settings(self):
+        from apps.pyqt_production.app import ProductionClusterApp
+        from scripts.verify_ui_redesign import _clipped_controls
+
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"IMAGE_CLUSTERING_APP_DIR": tmp}, clear=False):
+            settings_mod._RUNTIME_BASE_DIR = None
+            window = ProductionClusterApp(activate_runtime_root("UiUxPerformanceBadgeTest"))
+            try:
+                window.apply_screen_geometry_constraints((1280, 720))
+                window.resize(1280, 720)
+                window.show()
+                badge = window.performance_badge
+                header = window.scope_strip
+                for scale in (100, 200):
+                    window.theme_manager.set_text_scale(scale, persist=False)
+                    for profile, label in (
+                        ("small_machine", "Small machine"),
+                        ("low_memory", "Low memory"),
+                        ("max_speed", "Maximum speed"),
+                    ):
+                        with self.subTest(scale=scale, profile=profile):
+                            window.settings_store.setValue("performance/profile", profile)
+                            window._apply_workspace_preferences()
+                            APP.processEvents()
+                            self.assertTrue(badge.isVisible())
+                            self.assertEqual(label, badge.text())
+                            self.assertIn(label, badge.accessibleName())
+                            self.assertLess(badge.mapTo(header, badge.rect().bottomRight()).x(), header.width())
+                            self.assertEqual([], _clipped_controls(header))
+                with patch.object(window, "open_settings_dialog") as open_settings:
+                    badge.click()
+                    open_settings.assert_called_once_with("Performance")
+                window.settings_store.setValue("performance/profile", "balanced")
+                window._apply_workspace_preferences()
+                self.assertTrue(badge.isHidden())
+            finally:
+                window.theme_manager.set_text_scale(100, persist=False)
+                self._close_widget(window)
+
+    def test_custom_resource_budgets_round_trip_and_update_scheduler(self):
+        from apps.pyqt_production.app import ProductionClusterApp
+
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"IMAGE_CLUSTERING_APP_DIR": tmp}, clear=False):
+            settings_mod._RUNTIME_BASE_DIR = None
+            window = ProductionClusterApp(activate_runtime_root("UiUxCustomBudgetTest"))
+            try:
+                with patch.object(window, "_apply_custom_cpu_limit"), patch.object(window, "_begin_startup_readiness_check"):
+                    window._apply_settings_values({
+                        "performance/profile": "custom",
+                        "performance/custom_ram_mib": 3072,
+                        "performance/custom_cpu_slots": 2,
+                        "performance/custom_jobs": 1,
+                        "performance/custom_thumbnail_mib": 128,
+                        "performance/custom_embedding_mib": 384,
+                    })
+                    self.assertEqual("Custom", window.performance_badge.text())
+                    self.assertIn("3,072 MiB", window.performance_badge.toolTip())
+                    self.assertEqual(1, window.work_coordinator.cpu_capacity)
+                    self.assertEqual("cpu", window._build_request().preferred_execution_mode)
+                    environment = window.session_controller._worker_environment()
+                    self.assertEqual("3072", environment.value("CLUSTERLENS_WORKER_RAM_MIB"))
+                    self.assertEqual("384", environment.value("CLUSTERLENS_WORKER_EMBEDDING_MIB"))
+                    dialog = window._create_settings_dialog()
+                    try:
+                        self.assertFalse(dialog.custom_budget_group.isHidden())
+                        self.assertEqual(128, dialog.values()["performance/custom_thumbnail_mib"])
+                    finally:
+                        dialog.close()
+                    window._apply_settings_values({"performance/profile": "balanced"})
+                    self.assertTrue(window.performance_badge.isHidden())
+                    self.assertEqual(4, window.work_coordinator.cpu_capacity)
+            finally:
                 self._close_widget(window)
 
     def test_repeated_text_scale_reflow_preserves_people_route_focus_and_input(self):
@@ -831,6 +1249,123 @@ else:
             self.assertEqual(125, int(store.value("appearance/text_scale")))
             self.assertIs(window.settings_button, window.focusWidget())
 
+    def test_sources_tree_space_toggles_root_until_apply(self):
+        from ui.mode_panes import SourcePane
+
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "photos"
+            source.mkdir()
+            pane = SourcePane()
+            pane.resize(320, 480)
+            pane.show()
+            pane.begin_edit()
+            tree = pane.file_tree
+            model = pane.file_model
+            tree.setRootIndex(model.setRootPath(tmp))
+            self._wait_for(lambda: model.index(str(source)).isValid())
+            tree.setCurrentIndex(model.index(str(source)))
+            tree.setFocus()
+
+            QTest.keyClick(tree, Qt.Key.Key_Space)
+            self.assertTrue(pane.has_dirty_draft)
+            self.assertEqual((), pane.active_roots)
+            QTest.mouseClick(pane.apply_draft_button, Qt.MouseButton.LeftButton)
+            self.assertEqual((str(source),), pane.active_roots)
+
+            pane.begin_edit()
+            QTest.keyClick(tree, Qt.Key.Key_Space)
+            self.assertTrue(pane.has_dirty_draft)
+            self.assertEqual((str(source),), pane.active_roots)
+            QTest.mouseClick(pane.apply_draft_button, Qt.MouseButton.LeftButton)
+            self.assertEqual((), pane.active_roots)
+
+    def test_apply_shows_photos_before_index_is_ready(self):
+        from threading import Event
+
+        from PIL import Image
+        from apps.pyqt_production.app import ProductionClusterApp
+        from app.services.library_catalog import CatalogQuery
+
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "photos"
+            source.mkdir()
+            photo = source / "20261201_120000.jpg"
+            Image.new("RGB", (8, 8)).save(photo)
+            window = ProductionClusterApp(activate_runtime_root("UiUxFolderWorkflowTest"))
+            self.addCleanup(self._close_widget, window)
+            pane = window.library_pane
+            release_index = Event()
+            index_started = Event()
+            index = pane.catalog.index_discovered_folder
+
+            def delayed_index(*args, **kwargs):
+                index_started.set()
+                if not release_index.wait(timeout=8):
+                    raise AssertionError("Timed out waiting for the test to release indexing")
+                return index(*args, **kwargs)
+
+            with patch.object(pane.catalog, "index_discovered_folder", side_effect=delayed_index) as worker:
+                try:
+                    window.source_pane.begin_edit()
+                    window.source_pane.add_active_root(str(source))
+                    self.assertFalse(worker.called)
+                    window.source_pane.discard_draft()
+                    self.assertFalse(worker.called)
+                    window.source_pane.begin_edit()
+                    window.source_pane.add_active_root(str(source))
+                    window.source_pane.apply_draft()
+                    self._wait_for(index_started.is_set, timeout_s=8)
+                    self.assertTrue(pane._all_photos_active())
+                    self.assertEqual([str(photo)], pane.gallery.images)
+                    self.assertEqual(0, pane.catalog.query_assets(CatalogQuery()).total_count)
+                    window.source_pane.begin_edit()
+                    window.source_pane.apply_draft()
+                    self.assertEqual(1, worker.call_count)
+                    release_index.set()
+                    self._wait_for(lambda: pane._folder_status.get(str(source)) == "Ready", timeout_s=8)
+                    self.assertEqual(1, pane.catalog.query_assets(CatalogQuery()).total_count)
+                    pane.pause_folder_index(str(source))
+                    self.assertEqual([str(source)], window.settings_store.value("library/paused_index_folders", type=list))
+                    self.assertEqual(1, pane.catalog.query_assets(CatalogQuery()).total_count)
+                    self.assertEqual([str(photo)], pane.gallery.images)
+                    worker.side_effect = OSError("Fixture index is unavailable")
+                    pane.resume_folder_index(str(source))
+                    self._wait_for(lambda: pane._folder_status.get(str(source), "").startswith("Folder unavailable"))
+                    self.assertIn("folder is unavailable", pane.status_label.text())
+                    self.assertTrue(photo.is_file())
+                finally:
+                    release_index.set()
+                    self._close_widget(window)
+
+    def test_restored_folders_browse_read_only_and_index_on_normal_launch(self):
+        from PIL import Image
+        from apps.pyqt_production.app import ProductionClusterApp
+        from app.services.library_catalog import CatalogQuery
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "existing-photos"
+            folder.mkdir()
+            photo = folder / "existing.jpg"
+            Image.new("RGB", (8, 8)).save(photo)
+            store = QSettings(PRODUCTION_QSETTINGS_ORG, PRODUCTION_QSETTINGS_APP)
+            store.setValue("workspace/active_roots", json.dumps([str(folder)]))
+            store.setValue("safety/read_only_mode", True)
+            store.sync()
+
+            for read_only, expected_open_count in ((True, 0), (False, 1)):
+                with self.subTest(read_only=read_only):
+                    store.setValue("safety/read_only_mode", read_only)
+                    store.sync()
+                    window = ProductionClusterApp(activate_runtime_root("UiUxRestoredFolderTest"))
+                    try:
+                        pane = window.library_pane
+                        status = "Read-only browsing" if read_only else "Ready"
+                        self._wait_for(lambda: pane._folder_status.get(str(folder)) == status, timeout_s=8)
+                        self.assertEqual([str(photo)], pane.gallery.images)
+                        self.assertEqual(expected_open_count, pane.catalog.query_assets(CatalogQuery()).total_count)
+                    finally:
+                        self._close_widget(window)
+
     def test_shared_roots_manager_combines_scope_and_library_state(self):
         from apps.pyqt_production.app import ProductionClusterApp
 
@@ -846,8 +1381,7 @@ else:
                 window.library_pane.catalog.db_path,
             )
             window.source_pane.set_active_roots([str(source)])
-            window.library_pane.catalog.register_root(str(source))
-            window.library_pane.refresh_roots()
+            self._wait_for(lambda: window.library_pane._folder_status.get(str(source)) == "Ready")
             self._wait_for(lambda: window.library_pane._catalog_snapshot_job is None)
             window.set_active_workspace("library")
             window._edit_active_roots()
@@ -859,19 +1393,19 @@ else:
             window.source_pane.tabs.setCurrentIndex(1)
             self.assertEqual(1, window.source_pane.active_roots_list.count())
             item = window.source_pane.active_roots_list.item(0)
-            self.assertIn("online", item.text())
-            self.assertIn("0 photos", item.text())
+            self.assertIn("Selected", item.text())
+            self.assertIn("0 indexed", item.text())
             self.assertFalse(bool(item.flags() & Qt.ItemFlag.ItemIsUserCheckable))
             window.source_pane.active_roots_list.setCurrentItem(item)
             APP.processEvents()
-            self.assertEqual("Disable", window.source_pane.library_root_action_button.text())
+            self.assertEqual("Resume folder indexing", window.source_pane.library_root_action_button.accessibleName())
             self.assertTrue(window.source_pane.reveal_root_button.isEnabled())
-            self.assertFalse(window.source_pane.pause_library_root_button.isEnabled())
+            self.assertTrue(window.source_pane.pause_library_root_button.isEnabled())
             window.source_pane.set_library_root_job_state(str(source), "refreshing")
             APP.processEvents()
             self.assertIn("refreshing", window.source_pane.active_roots_list.currentItem().text())
             self.assertTrue(window.source_pane.pause_library_root_button.isEnabled())
-            self.assertEqual("Storage", window.source_pane.data_home_button.text())
+            self.assertEqual("Storage", window.source_pane.storage_action.text())
             window.source_pane.tabs.setCurrentIndex(0)
             window.source_pane.add_active_root(str(Path(tmp) / "draft-only"))
             self.assertTrue(window.source_pane.has_dirty_draft)
@@ -882,15 +1416,26 @@ else:
     def test_cleanup_duplicate_actions_flow_and_only_show_review_controls_for_a_group(self):
         from app.path_scope import PathScope
         from app.services.duplicate_review import DuplicateCandidate, DuplicateGroup
+        from app.services.library_catalog import CatalogQuery
         from ui.library_pane import LibraryPane
 
         pane = LibraryPane(lambda: PathScope.from_paths(("/photos",)), lambda: None)
         self.addCleanup(self._close_widget, pane)
         scan_flow = pane.duplicate_scan_actions.layout()
         selection_flow = pane.duplicate_selection_actions.layout()
-        self.assertEqual(4, scan_flow.count())
+        self.assertEqual(3, scan_flow.count())
         self.assertEqual(4, selection_flow.count())
         self.assertTrue(pane.duplicate_selection_actions.isHidden())
+        self.assertIn("No photos in this view", pane.batch_selection_label.text())
+        self.assertEqual("Preview selected group for Trash…", pane.trash_selected_group_button.text())
+        self.assertEqual("Review all duplicate and burst groups for Trash…", pane.trash_all_groups_button.text())
+        search_index = next(i for i in range(pane.tabs.count()) if pane.tabs.tabText(i) == "Search")
+        pane.tabs.setCurrentIndex(search_index)
+        pane._active_query = CatalogQuery(text="not-found")
+        self.assertIn("No indexed photos match these search filters", pane._empty_index_message("ready"))
+        pane._folder_status["/photos"] = "Indexing paused"
+        self.assertIn("Indexing is paused", pane._empty_index_message("ready"))
+        pane._folder_status.clear()
         self.assertGreater(scan_flow.heightForWidth(240), scan_flow.heightForWidth(1600))
         for action_surface in (
             pane.batch_tool_actions,
@@ -917,12 +1462,15 @@ else:
         pane.duplicate_list.setCurrentRow(0)
         APP.processEvents()
         self.assertFalse(pane.duplicate_selection_actions.isHidden())
+        self.assertIn("highest pixel count", pane.duplicate_detail.text())
+        self.assertIn("Compare the side-by-side thumbnails", pane.duplicate_detail.text())
         self.assertTrue(pane.open_duplicate_group_button.isEnabled())
         self.assertTrue(pane.not_duplicate_button.isEnabled())
         self.assertEqual(
             ["/photos/keeper.jpg", "/photos/other.jpg"],
             pane.duplicate_preview_gallery._model.all_paths(),  # noqa: SLF001 - verifies the virtual review model
         )
+        self.assertIn("keeper suggestion first", pane.duplicate_preview_heading.text())
         self.assertEqual(
             "Selected duplicate group photo preview",
             pane.duplicate_preview_gallery.table.accessibleName(),
@@ -934,6 +1482,212 @@ else:
             [(["/photos/keeper.jpg", "/photos/other.jpg"], "Hash duplicate review: keeper.jpg")],
             opened,
         )
+        def no_candidates(**options):
+            options["embedding_coverage_callback"](0, 3)
+            return []
+
+        with patch.object(pane.duplicate_service, "build_groups", side_effect=no_candidates):
+            for kinds, text in (
+                (("exact", "near"), "No matching duplicates found"),
+                (("burst",), "No bursts found"),
+            ):
+                pane.find_duplicates(kinds)
+                self._wait_for(lambda: pane._duplicate_job is None)
+                self.assertIn(text, pane.status_label.text())
+                self.assertIn("Saved model data available for 0 of 3 photos", pane.status_label.text())
+                self.assertEqual(0, pane.duplicate_list.count())
+                self.assertTrue(pane.duplicate_selection_actions.isHidden())
+
+    def test_manual_group_description_saves_without_writing_source_photo(self):
+        from tempfile import TemporaryDirectory
+
+        from app.path_scope import PathScope
+        from ui.library_pane import LibraryPane
+
+        with TemporaryDirectory() as tmp:
+            photo = Path(tmp) / "photo.jpg"
+            photo.write_bytes(b"generated local test photo bytes")
+            original = photo.read_bytes()
+            pane = LibraryPane(lambda: PathScope.from_paths((tmp,)), lambda: None)
+            self.addCleanup(self._close_widget, pane)
+            pane._read_only_mode = True
+
+            pane.show_cluster_description("fixture-cluster", [str(photo)])
+            self.assertEqual("Cluster Context", pane.tabs.tabText(pane.tabs.currentIndex()))
+            self._wait_for(lambda: "Loading any saved" not in pane.manual_context_status.text())
+            self.assertIn("No manual description", pane.manual_context_status.text())
+            pane.manual_context_title.setText("Weekend walk")
+            pane.manual_context_description.setPlainText("A short walk beside the river.")
+            self.assertTrue(pane.save_manual_context_button.isEnabled())
+            pane.save_manual_context_button.click()
+            self._wait_for(lambda: pane.manual_context_status.text().startswith("Saved “Weekend walk”"))
+
+            cache_key = pane._manual_context_cache_key("fixture-cluster", (str(photo),))
+            record = pane.catalog.load_cluster_context(cache_key)
+            self.assertIsNotNone(record)
+            self.assertEqual("manual", record.status)
+            self.assertEqual("A short walk beside the river.", record.description)
+            self.assertEqual(original, photo.read_bytes())
+
+            pane.manual_context_title.clear()
+            pane.manual_context_description.clear()
+            pane.show_cluster_description("fixture-cluster", [str(photo)])
+            self._wait_for(lambda: pane.manual_context_title.text() == "Weekend walk")
+            self.assertEqual("A short walk beside the river.", pane.manual_context_description.toPlainText())
+
+    def test_manual_description_load_does_not_steal_focus_from_provider_controls(self):
+        from threading import Event
+        from tempfile import TemporaryDirectory
+
+        from app.path_scope import PathScope
+        from ui.library_pane import LibraryPane
+
+        with TemporaryDirectory() as tmp:
+            pane = LibraryPane(lambda: PathScope.from_paths((tmp,)), lambda: None)
+            self.addCleanup(self._close_widget, pane)
+            pane.show()
+            APP.processEvents()
+            load_started = Event()
+            release_load = Event()
+
+            def delayed_load(_cache_key):
+                load_started.set()
+                if not release_load.wait(3):
+                    raise TimeoutError("test did not release the manual description load")
+                return None
+
+            with patch.object(pane.catalog, "load_cluster_context", side_effect=delayed_load):
+                pane.show_cluster_description("fixture-cluster", [str(Path(tmp) / "photo.jpg")])
+                self.assertTrue(load_started.wait(3))
+                self.assertIs(APP.focusWidget(), pane.manual_context_title)
+                pane.context_scroll.ensureWidgetVisible(pane.context_provider)
+                pane.context_provider.setFocus(Qt.FocusReason.OtherFocusReason)
+                APP.processEvents()
+                self.assertIs(APP.focusWidget(), pane.context_provider)
+                release_load.set()
+                self._wait_for(lambda: pane.manual_context_status.text().startswith("No manual description"))
+                self.assertIs(APP.focusWidget(), pane.context_provider)
+
+    def test_cluster_context_provider_fields_remain_in_tab_order_after_scroll(self):
+        from tempfile import TemporaryDirectory
+
+        from app.path_scope import PathScope
+        from ui.library_pane import LibraryPane
+
+        with TemporaryDirectory() as tmp:
+            pane = LibraryPane(lambda: PathScope.from_paths((tmp,)), lambda: None)
+            self.addCleanup(self._close_widget, pane)
+            pane.resize(1280, 720)
+            pane.show()
+            pane.tabs.setCurrentWidget(pane.context_page)
+            APP.processEvents()
+            pane.context_scroll.verticalScrollBar().setValue(pane.context_scroll.verticalScrollBar().maximum())
+            pane.context_scroll.ensureWidgetVisible(pane.context_provider)
+            APP.processEvents()
+
+            pane.context_provider.setFocus(Qt.FocusReason.OtherFocusReason)
+            APP.processEvents()
+            self.assertIs(APP.focusWidget(), pane.context_provider)
+            QTest.keyClick(pane.context_provider, Qt.Key.Key_Tab)
+            APP.processEvents()
+            self.assertIs(APP.focusWidget(), pane.context_model)
+            QTest.keyClick(pane.context_model, Qt.Key.Key_Tab)
+            APP.processEvents()
+            self.assertIs(APP.focusWidget(), pane.context_endpoint)
+
+    def test_duplicate_jobs_have_scope_bound_view_and_retry_actions(self):
+        from app.path_scope import PathScope
+        from app.services.duplicate_review import DuplicateCandidate, DuplicateGroup
+        from ui.job_manager import JobManager
+        from ui.library_pane import LibraryPane
+
+        manager = JobManager()
+        active_scope = [PathScope.from_paths(("/photos",))]
+        pane = LibraryPane(
+            lambda: active_scope[0],
+            lambda: None,
+            job_manager=manager,
+        )
+        self.addCleanup(self._close_widget, pane)
+        self._wait_for(lambda: pane._catalog_snapshot_job is None)
+        candidate = DuplicateCandidate("/photos/other.jpg", "", 10, 10, 10)
+        group = DuplicateGroup(
+            group_id="job-result",
+            kind="exact",
+            keeper_path="/photos/keeper.jpg",
+            members=(DuplicateCandidate("/photos/keeper.jpg", "", 20, 20, 20), candidate),
+            summary="Identical file bytes (SHA-256)",
+            review_keys=("fixture",),
+        )
+        opened: list[bool] = []
+        pane.duplicate_results_requested.connect(lambda: opened.append(True))
+
+        with patch.object(pane.duplicate_service, "build_groups", return_value=[group]):
+            pane.find_duplicates(("exact",))
+            self._wait_for(lambda: pane._duplicate_job is None and bool(pane._duplicate_groups))
+        scan = next(job for job in manager.history(50) if job.label == "Finding Hash duplicate")
+        self.assertEqual("View results", scan.action_label)
+        scan.action_fn()
+        self.assertEqual([True], opened)
+
+        stale_action = scan.action_fn
+        with patch.object(pane.duplicate_service, "build_groups", return_value=[]):
+            pane.find_duplicates(("exact",))
+            self.assertEqual("", scan.action_label)
+            stale_action()
+            self.assertEqual([True], opened)
+            self._wait_for(lambda: pane._duplicate_job is None)
+
+        with patch.object(
+            pane.duplicate_service,
+            "build_groups",
+            side_effect=[RuntimeError("fixture scan failure"), [group]],
+        ) as build_groups:
+            pane.find_duplicates(("exact",))
+            self._wait_for(lambda: pane._duplicate_job is None)
+            failed = next(job for job in manager.history(50) if job.label == "Finding Hash duplicate" and job.status == "failed")
+            self.assertEqual("Retry duplicate scan", failed.action_label)
+            failed.action_fn()
+            self._wait_for(lambda: pane._duplicate_job is None and bool(pane._duplicate_groups))
+            self.assertEqual(2, build_groups.call_count)
+            self.assertEqual(("exact",), build_groups.call_args_list[1].kwargs["kinds"])
+
+        retry_job = next(job for job in manager.history(50) if job.label == "Finding Hash duplicate" and job.status == "finished" and job.action_label == "View results")
+        retry_action = retry_job.action_fn
+        active_scope[0] = PathScope()
+        pane.active_scope_changed()
+        retry_action()
+        self.assertEqual([True], opened)
+
+        pane._duplicate_groups = [group]
+        with (
+            patch(
+                "ui.library_pane._DuplicateTrashPreviewDialog",
+                return_value=SimpleNamespace(
+                    exec=lambda: QDialog.DialogCode.Accepted,
+                    selected_paths=lambda: [candidate.image_path],
+                ),
+            ),
+            patch.object(
+                pane.gallery.action_service,
+                "move_to_trash",
+                return_value=SimpleNamespace(
+                    changed_paths=[(candidate.image_path, "/trash/other.jpg")],
+                    operation_id="fixture-trash-operation",
+                ),
+            ),
+            patch.object(pane, "invalidate_recent_recovery") as invalidate_recovery,
+        ):
+            pane.trash_duplicate_kind("exact")
+            self._wait_for(
+                lambda: any(
+                    job.label == "Trashing Hash duplicate Candidates" and job.status == "finished"
+                    for job in manager.history(50)
+                )
+            )
+            invalidate_recovery.assert_called_once()
+            self.assertEqual([], pane._duplicate_groups)
+        self.assertTrue(pane.shutdown_jobs(timeout_ms=5000))
 
     def test_face_detect_actions_wrap_even_when_refresh_actions_are_disabled(self):
         from ui.search_pane import SearchPane

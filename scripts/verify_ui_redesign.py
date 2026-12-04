@@ -45,6 +45,8 @@ def _settle_until(app, predicate, *, timeout_seconds: float = 5.0) -> bool:
 
 
 def _close_widget(app, widget, *, cycles: int = 300) -> bool:
+    from PyQt6.QtTest import QTest
+
     for _index in range(max(1, int(cycles))):
         try:
             accepted = bool(widget.close())
@@ -57,6 +59,7 @@ def _close_widget(app, widget, *, cycles: int = 300) -> bool:
                     return True
             except RuntimeError:
                 return True
+        QTest.qWait(10)
     return False
 
 
@@ -81,8 +84,22 @@ def _control_text(widget) -> str:
 
 def _focus_order(owner) -> list[dict[str, str]]:
     from PyQt6.QtCore import Qt
-    from PyQt6.QtWidgets import QApplication, QWidget
+    from PyQt6.QtWidgets import QApplication, QScrollArea, QWidget
     from PyQt6.QtTest import QTest
+
+    # Offscreen Qt can deactivate the main window when a transient tooltip closes.
+    # Replay Tab on the same foreground window a desktop user would be typing into.
+    owner.window().activateWindow()
+    QApplication.processEvents()
+
+    def reveal_scroll_control(control) -> None:
+        ancestor = control.parentWidget()
+        while ancestor is not None and ancestor is not owner:
+            if isinstance(ancestor, QScrollArea):
+                ancestor.ensureWidgetVisible(control)
+                QApplication.processEvents()
+                return
+            ancestor = ancestor.parentWidget()
 
     results: list[dict[str, str]] = []
     focusable = _focusable_controls(owner)
@@ -92,6 +109,7 @@ def _focus_order(owner) -> list[dict[str, str]]:
     for seed in focusable:
         if id(seed) in seen:
             continue
+        reveal_scroll_control(seed)
         seed.setFocus(Qt.FocusReason.OtherFocusReason)
         QApplication.processEvents()
         widget = QApplication.focusWidget() or owner.focusWidget()
@@ -120,9 +138,10 @@ def _focus_order(owner) -> list[dict[str, str]]:
             break
         added = False
         for widget in additions:
+            reveal_scroll_control(widget)
             widget.setFocus(Qt.FocusReason.OtherFocusReason)
             QApplication.processEvents()
-            if QApplication.focusWidget() is not widget:
+            if (QApplication.focusWidget() or owner.focusWidget()) is not widget:
                 continue
             seen.add(id(widget))
             results.append(_focus_entry(widget))
@@ -194,6 +213,10 @@ def _focus_validation(entries: list[dict[str, str]], controls: list[dict[str, st
         if not str(entry["accessible_name"] or "").strip() and not str(entry["text"] or "").strip()
     ]
     def key(entry: dict[str, str]) -> tuple[str, str, str, str]:
+        # Tab traversal can change the selection and the count on an action.
+        # A named control preserves its identity while that copy updates.
+        if entry["name"]:
+            return (entry["class"], entry["name"], "", "")
         return (
             entry["class"],
             entry["name"],
@@ -441,18 +464,18 @@ def _timeline_layout_evidence(pane) -> dict[str, object]:
     expected = {
         "wide": {
             "start": (0, 0, 1, 1), "end": (0, 1, 1, 1), "camera": (0, 2, 1, 1),
-            "date_source": (0, 3, 1, 1), "grouping": (0, 4, 1, 1), "show": (0, 5, 1, 1),
-            "advanced": (1, 0, 1, 6),
+            "grouping": (0, 3, 1, 1), "show": (0, 4, 1, 1),
+            "advanced": (1, 0, 1, 5),
         },
         "medium": {
-            "start": (0, 0, 1, 1), "end": (0, 1, 1, 1), "camera": (0, 2, 1, 4),
-            "date_source": (1, 0, 1, 3), "grouping": (1, 3, 1, 1), "show": (1, 4, 1, 2),
-            "advanced": (2, 0, 1, 6),
+            "start": (0, 0, 1, 1), "end": (0, 1, 1, 1), "camera": (0, 2, 1, 3),
+            "grouping": (1, 0, 1, 2), "show": (1, 2, 1, 3),
+            "advanced": (2, 0, 1, 5),
         },
         "narrow": {
             "start": (0, 0, 1, 1), "end": (1, 0, 1, 1), "camera": (2, 0, 1, 1),
-            "date_source": (3, 0, 1, 1), "grouping": (4, 0, 1, 1), "show": (5, 0, 1, 1),
-            "advanced": (6, 0, 1, 1),
+            "grouping": (3, 0, 1, 1), "show": (4, 0, 1, 1),
+            "advanced": (5, 0, 1, 1),
         },
     }[mode]
     widths = pane._timeline_primary_widths()
@@ -567,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     dialogs = []
     required_routes = {
-        "library": ("timeline", "all_photos", "search", "albums"),
+        "library": ("timeline", "all_photos", "search"),
         "organize": ("photos", "tags", "context"),
         "people": ("people", "all_faces", "unnamed", "detect", "review", "review_name", "find", "identities"),
         "tools": ("duplicates", "rename", "recovery"),
@@ -577,6 +600,30 @@ def main(argv: list[str] | None = None) -> int:
         window.show()
         apply_app_theme(app, "dark")
         report["theme_contrast"]["dark"] = _palette_contrast_evidence(app)
+        # Exercise saved review, selection and cropping through a real disposable
+        # database. Synthetic vectors make this fixture independent of model files.
+        from array import array
+        from app.services.face_search import FaceIndexService
+        from infra.runtime import ExecutionPolicy
+
+        policy = ExecutionPolicy(preferred_mode="cpu")
+        saved = FaceIndexService(db_path=runtime_root / "saved-fixture.db", execution_policy=policy, store_names_locally=True)
+        with saved._connect() as db:
+            for index, path in enumerate(fixture_paths):
+                stat = Path(path).stat()
+                vector = array("f", (1.0, index * 0.02, 0.0)).tobytes()
+                db.execute(
+                    "INSERT INTO face_index(image_path, face_index, bbox_json, face_confidence, embedding, mtime_ns, file_size) "
+                    "VALUES (?, 0, '[10,10,60,60]', 0.99, ?, ?, ?)", (path, vector, stat.st_mtime_ns, stat.st_size),
+                )
+                db.execute(
+                    "INSERT INTO face_scan_images(image_path, mtime_ns, file_size, face_count, image_width, image_height) "
+                    "VALUES (?, ?, ?, 1, 96, 96)", (path, stat.st_mtime_ns, stat.st_size),
+                )
+        window.face_service_global = saved
+        window.face_services_global = {"human": saved}
+        window.face_service_session = FaceIndexService(db_path=runtime_root / "session-fixture.db", execution_policy=policy)
+        window.face_services_session = {"human": window.face_service_session}
         window._build_faces_workspace_widget()
         window._build_names_workspace_widget()
 
@@ -642,33 +689,35 @@ def main(argv: list[str] | None = None) -> int:
                     "primary_bounds": _primary_bounds(window),
                     **_focus_evidence(window),
                 }
-                if route == "library":
-                    surfaces[route]["timeline_layout"] = _timeline_layout_evidence(window.library_pane)
-
             for group, sections in required_routes.items():
                 for section in sections:
                     if group == "library":
+                        window._workspace_sections["library"] = section
                         window.set_active_workspace("library")
-                        window.library_pane.set_surface_group("library", section)
                     elif group == "organize":
                         window.set_active_workspace(
                             {"photos": "clustering", "tags": "tags", "context": "cluster_context"}[section]
                         )
                     elif group == "people":
-                        window._pending_people_section = section
-                        if section == "people":
-                            window.set_active_workspace("names")
-                        elif section == "review":
-                            window.set_active_workspace("people_cleanup")
-                        else:
-                            window.set_active_workspace("faces")
-                            window._apply_people_section()
+                        window._activate_people_task(section)
                         if section == "review" and window.faces_pane is not None:
                             window.faces_pane.face_pending_items_toggle.setChecked(True)
                     else:
                         window.set_active_workspace("tools")
                         window.library_pane.set_surface_group("tools", section)
                     _settle(app)
+                    if group == "organize" and section == "photos":
+                        gallery = window.photo_gallery
+                        selected_group = next(
+                            (item for item in gallery._model.sections() if gallery._model.paths_for_section(item.section_id)),
+                            None,
+                        )
+                        if selected_group is not None:
+                            gallery._toggle_checked_section(selected_group.section_id)
+                            _settle(app)
+                    search_loaded = (group, section) != ("library", "search") or _settle_until(
+                        app, lambda: window.library_pane._search_matches == len(fixture_paths)
+                    )
                     background_idle = _settle_until(app, lambda: window.job_manager.active_count() == 0)
                     if group == "people":
                         seed_people_fixture()
@@ -682,19 +731,47 @@ def main(argv: list[str] | None = None) -> int:
                         "route": route_key,
                         "screenshot": str(screenshot),
                         "saved": bool(window.grab().save(str(screenshot), "PNG")),
-                        "background_idle": background_idle,
+                        "background_idle": background_idle and search_loaded,
                         "empty_scope_visible": window.workspace_stack.currentWidget() is window.empty_scope_panel,
                         "clipped_controls": _clipped_controls(window),
                         "primary_bounds": _primary_bounds(window),
                         **_focus_evidence(window),
                     }
+                    if (group, section) == ("library", "timeline"):
+                        evidence["timeline_layout"] = _timeline_layout_evidence(window.library_pane)
                     surfaces[f"route_{group}_{section}"] = evidence
+                    if (group, section) == ("organize", "photos"):
+                        gallery = window.photo_gallery
+                        gallery.set_grouping_stage("Analyzing similarity…", 45)
+                        _settle(app)
+                        grouping_path = report_dir / f"{size_key}_organize_grouping.png"
+                        surfaces["organize_grouping"] = {
+                            "screenshot": str(grouping_path),
+                            "saved": bool(window.grab().save(str(grouping_path), "PNG")),
+                            "clipped_controls": _clipped_controls(window),
+                            "primary_bounds": _primary_bounds(window),
+                            **_focus_evidence(window),
+                        }
+                        gallery.set_grouping_stage("12 groups · 203 grouped · 277 ungrouped")
+                        gallery.back_to_folder_button.show()
+                        _settle(app)
+                        results_path = report_dir / f"{size_key}_organize_results.png"
+                        surfaces["organize_results"] = {
+                            "screenshot": str(results_path),
+                            "saved": bool(window.grab().save(str(results_path), "PNG")),
+                            "clipped_controls": _clipped_controls(window),
+                            "primary_bounds": _primary_bounds(window),
+                            **_focus_evidence(window),
+                        }
+                        gallery.back_to_folder_button.hide()
+                        gallery.set_grouping_stage("")
             # Roots is an on-demand staged editor. These empty fixture folders
             # make the Sources and Catalog evidence independent of user media.
             fixture_root = runtime_root / "evidence-roots" / size_key
             fixture_root.mkdir(parents=True, exist_ok=True)
             window.source_pane.set_selected_directory(str(fixture_root), activate_scope=False)
             window._edit_active_roots()
+            window.source_pane.tabs.setCurrentIndex(0)
             window.source_pane.add_active_root(str(fixture_root))
             _settle(app)
             roots_sources_path = report_dir / f"{size_key}_roots_sources.png"
@@ -736,6 +813,17 @@ def main(argv: list[str] | None = None) -> int:
                 "primary_bounds": _primary_bounds(window),
                 **_focus_evidence(window),
             }
+            window.clustering_pane.hide_requested.emit()
+            _settle(app)
+            collapsed_path = report_dir / f"{size_key}_organize_advanced_collapsed.png"
+            surfaces["organize_advanced_collapsed"] = {
+                "screenshot": str(collapsed_path),
+                "saved": bool(window.grab().save(str(collapsed_path), "PNG")),
+                "clipped_controls": _clipped_controls(window),
+                "primary_bounds": _primary_bounds(window),
+                **_focus_evidence(window),
+            }
+            window.organize_options_button.click()
 
             # Production deliberately hides SearchPane's duplicate task tabs.
             # Build the lazily-loaded face surface once and exercise the shell's
@@ -771,6 +859,25 @@ def main(argv: list[str] | None = None) -> int:
             }
             apply_app_theme(app, "dark")
             report["sizes"][size_key] = surfaces
+
+        # Follow the real guided Save and Undo paths on disposable SQLite rows.
+        # Supply only the modal text input so the acceptance replay is noninteractive.
+        from unittest.mock import patch
+
+        window._activate_people_task("review_name")
+        pane = window.faces_pane
+        review_ready = _settle_until(app, lambda: pane.guided_name_button.isEnabled() and bool(pane._selected_detected_face_indexed_refs()))
+        refs = pane._selected_detected_face_indexed_refs() if review_ready else []
+        with patch.object(pane, "_prompt_for_face_identity_name", return_value="Fixture person"):
+            if refs:
+                pane.guided_name_button.click()
+        committed = bool(refs) and _settle_until(app, lambda: bool(pane._guided_face_review_undo_token))
+        saved_name = committed and all(saved.load_face_record(*ref).person_name == "Fixture person" for ref in refs)
+        if saved_name:
+            pane.guided_undo_button.click()
+        undone = saved_name and _settle_until(app, lambda: not pane._guided_face_review_undo_token)
+        restored = undone and all(not saved.load_face_record(*ref).person_name for ref in refs)
+        report["guided_naming"] = {"selected": len(refs), "saved": bool(saved_name), "undone": bool(restored)}
 
         required_route_keys = [
             f"{group}.{section}"
@@ -986,7 +1093,7 @@ def main(argv: list[str] | None = None) -> int:
             "dialogs_and_window_closed": all(shutdown_checks),
             "checks": shutdown_checks,
         }
-        report["validation"] = "PASS" if all(primary_checks) and all(screenshot_checks) and all(timeline_checks) and all(clipping_checks) and all(focus_checks) and all(coverage_checks) and all(background_idle_checks) and all(contrast_checks) and all(shutdown_checks) and all(report["jobs"]["state_fixture"].values()) else "FAIL"
+        report["validation"] = "PASS" if all(primary_checks) and all(screenshot_checks) and all(timeline_checks) and all(clipping_checks) and all(focus_checks) and all(coverage_checks) and all(background_idle_checks) and all(contrast_checks) and all(shutdown_checks) and all(report["jobs"]["state_fixture"].values()) and all(report["guided_naming"].values()) else "FAIL"
         report_path = report_dir / "ui_redesign.json"
         report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(json.dumps({"validation": report["validation"], "report": str(report_path)}, indent=2))

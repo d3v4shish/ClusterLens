@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from infra.runtime import ExecutionPolicy, RuntimeCapabilityService, preload_onnx_cuda_runtime_libraries
+from infra.performance import PerformanceProfile
 from infra.settings import get_settings
 
 try:
@@ -21,12 +22,14 @@ class OnnxModelService:
         self,
         execution_policy: ExecutionPolicy | None = None,
         runtime_service: RuntimeCapabilityService | None = None,
+        performance_profile: PerformanceProfile | None = None,
     ) -> None:
         self.settings = get_settings()
         self.model_dir = self.settings.cache_dir / "onnx_models"
         self.model_dir.mkdir(parents=True, exist_ok=True)
         self.runtime_service = runtime_service or RuntimeCapabilityService()
         self.execution_policy = execution_policy or self.runtime_service.select_policy(self.settings.preferred_execution_mode)
+        self.performance_profile = performance_profile
         self._sessions: dict[tuple[str, str], object] = {}
 
     def available(self) -> bool:
@@ -50,6 +53,7 @@ class OnnxModelService:
         model: torch.nn.Module,
         input_size: tuple[int, int],
         provider: str | None = None,
+        performance_profile: PerformanceProfile | None = None,
     ):
         if not self.available() or not self.export_supported(model_name):
             return None
@@ -57,7 +61,8 @@ class OnnxModelService:
             return None
 
         selected_provider = self._select_provider(provider)
-        cache_key = (model_name, selected_provider)
+        profile_name = getattr(performance_profile or self.performance_profile, "name", "")
+        cache_key = (model_name, f"{selected_provider}:{profile_name}")
         if cache_key in self._sessions:
             return self._sessions[cache_key]
 
@@ -73,16 +78,24 @@ class OnnxModelService:
                 onnx_path,
                 selected_provider,
                 allow_cpu_fallback=self.execution_policy.preferred_mode == "auto",
+                session_options=self._session_options(performance_profile),
             )
         except Exception:
             return None
         return self._sessions[cache_key]
 
-    def session_from_asset(self, model_name: str, onnx_path: Path, provider: str | None = None):
+    def session_from_asset(
+        self,
+        model_name: str,
+        onnx_path: Path,
+        provider: str | None = None,
+        performance_profile: PerformanceProfile | None = None,
+    ):
         if not self.available() or not Path(onnx_path).exists():
             return None
         selected_provider = self._select_provider(provider)
-        cache_key = (f"asset:{model_name}:{Path(onnx_path).resolve()}", selected_provider)
+        profile_name = getattr(performance_profile or self.performance_profile, "name", "")
+        cache_key = (f"asset:{model_name}:{Path(onnx_path).resolve()}", f"{selected_provider}:{profile_name}")
         if cache_key in self._sessions:
             return self._sessions[cache_key]
         try:
@@ -90,6 +103,7 @@ class OnnxModelService:
                 onnx_path,
                 selected_provider,
                 allow_cpu_fallback=self.execution_policy.preferred_mode == "auto",
+                session_options=self._session_options(performance_profile),
             )
         except Exception:
             return None
@@ -124,18 +138,38 @@ class OnnxModelService:
             return "CUDAExecutionProvider"
         return "CPUExecutionProvider"
 
+    def _session_options(self, performance_profile: PerformanceProfile | None = None):
+        profile = performance_profile or self.performance_profile
+        if getattr(profile, "name", "") != "small_machine" or ort is None:
+            return None
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        return options
+
     @staticmethod
-    def _create_session_with_fallback(onnx_path: Path, provider: str, *, allow_cpu_fallback: bool = True):
+    def _create_session_with_fallback(
+        onnx_path: Path,
+        provider: str,
+        *,
+        allow_cpu_fallback: bool = True,
+        session_options=None,
+    ):
         selected = str(provider or "CPUExecutionProvider")
         ordered = [selected, "CPUExecutionProvider"] if selected != "CPUExecutionProvider" else ["CPUExecutionProvider"]
         if selected == "CUDAExecutionProvider":
             preload_onnx_cuda_runtime_libraries()
+        options = {"providers": ordered}
+        if session_options is not None:
+            options["sess_options"] = session_options
         try:
-            return ort.InferenceSession(str(onnx_path), providers=ordered)
+            return ort.InferenceSession(str(onnx_path), **options)
         except Exception:
             if selected == "CPUExecutionProvider" or not allow_cpu_fallback:
                 raise
-            return ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            options["providers"] = ["CPUExecutionProvider"]
+            return ort.InferenceSession(str(onnx_path), **options)
 
     @staticmethod
     def _export(model: torch.nn.Module, input_size: tuple[int, int], onnx_path: Path, provider: str) -> None:

@@ -15,4 +15,15 @@ for variable in CLUSTERLENS_RUNTIME_ROOT IMAGE_CLUSTERING_APP_DIR; do
 done
 
 cd "$repo_root"
-exec uv run --locked python -m apps.pyqt_production "$@"
+uv_bin="uv"
+if ! command -v "$uv_bin" >/dev/null 2>&1; then
+    uv_bin="$repo_root/build/toolchain/uv/uv"
+    if [[ ! -x "$uv_bin" ]]; then
+        printf '%s\n' "ClusterLens needs uv to start its CPU source environment. See BUILD.md." >&2
+        exit 2
+    fi
+    if [[ -d "$repo_root/build/uv-cache" && -z "${UV_CACHE_DIR:-}" ]]; then
+        export UV_CACHE_DIR="$repo_root/build/uv-cache"
+    fi
+fi
+exec "$uv_bin" run --locked python -m apps.pyqt_production "$@"

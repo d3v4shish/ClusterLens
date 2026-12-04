@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from PyQt6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QSettings, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QSettings, QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -38,7 +38,7 @@ from app.services.data_home import DataHomeInventory, DataHomeManager
 from app.services.clustering_options import clustering_model_names, model_label
 from app.services.gallery_actions import CLUSTERLENS_TRASH_DIR_NAME, GalleryActionService
 from app.services.face_model_installer import FaceModelInstaller, face_model_runtime_root_dir
-from app.services.model_assets import TEXT_MODEL_ORDER, ModelAssetService
+from app.services.model_assets import MODEL_DOWNLOAD_ESTIMATE_MIB, TEXT_MODEL_ORDER, ModelAssetService
 from app.services.model_downloads import ModelDownloadItem
 from apps.pyqt_production.model_download_controller import ModelDownloadController
 from ui.async_job import AsyncJob, defer_async_job_dispose, raise_if_cancelled, start_job_in_thread, wait_for_thread_shutdown
@@ -50,7 +50,7 @@ from ui.work_coordinator import JobSpec, WorkCoordinator
 from apps.pyqt_production.identity import PRODUCTION_DISPLAY_NAME
 from apps.shared.runtime_support import RuntimeLayout, open_path_in_shell
 from apps.shared.support_bundle import export_support_bundle
-from infra.performance import detect_system_resources, select_performance_profile
+from infra.performance import CUSTOM_BUDGET_KEYS, CUSTOM_PROFILE, detect_system_resources, select_performance_profile
 from infra.runtime import RuntimeCapabilityService, available_execution_modes
 from infra.settings import get_production_settings_registry, get_settings
 
@@ -287,6 +287,8 @@ class ProductionSettingsDialog(QDialog):
         self.model_download_controller.cancelled.connect(self._on_model_download_cancelled)
         self.model_download_controller.running_changed.connect(self._on_model_download_running_changed)
         self._load_values()
+        if self.model_download_controller.is_running():
+            self._on_model_download_running_changed(True)
         if auto_refresh:
             self.refresh_runtime_diagnostics()
             self.refresh_cache_usage()
@@ -317,6 +319,16 @@ class ProductionSettingsDialog(QDialog):
         self._build_diagnostics_tab()
         self._build_about_tab()
         self._reorganize_settings_categories()
+
+        self.model_download_progress_row = QWidget(self)
+        download_layout = QHBoxLayout(self.model_download_progress_row)
+        download_layout.setContentsMargins(0, 0, 0, 0)
+        download_layout.addWidget(QLabel("Model download", self.model_download_progress_row))
+        self.model_download_progress_bar = QProgressBar(self.model_download_progress_row)
+        self.model_download_progress_bar.setAccessibleName("Model download progress")
+        download_layout.addWidget(self.model_download_progress_bar, stretch=1)
+        self.model_download_progress_row.hide()
+        layout.addWidget(self.model_download_progress_row)
 
         self.operation_progress_bar = QProgressBar(self)
         self.operation_progress_bar.setTextVisible(False)
@@ -717,6 +729,8 @@ class ProductionSettingsDialog(QDialog):
         self.precision_mode.addItem("Full precision (FP32)", "fp32")
         self.precision_mode.addItem("Mixed precision (FP16 with fallback)", "fp16")
         self.performance_profile = QComboBox()
+        self.performance_profile.addItem("Small machine (CPU only)", "small_machine")
+        self.performance_profile.addItem("Custom (CPU only)", CUSTOM_PROFILE)
         self.performance_profile.addItem("Low memory", "low_memory")
         self.performance_profile.addItem("Balanced", "balanced")
         self.performance_profile.addItem("Maximum speed", "max_speed")
@@ -754,6 +768,26 @@ class ProductionSettingsDialog(QDialog):
         )
         form.addRow("Compute device", self.execution_mode)
         form.addRow("Performance preset", self.performance_profile)
+        self.custom_budget_group = QGroupBox("Custom resource budgets", tab)
+        budget_form = QFormLayout(self.custom_budget_group)
+        self.custom_budget_inputs = {}
+        for key, label, minimum, maximum, suffix in (
+            ("custom_ram_mib", "Managed RAM target", 512, 262144, " MiB"),
+            ("custom_cpu_slots", "CPU cores (Linux) or work slots", 1, 64, ""),
+            ("custom_jobs", "Simultaneous scheduled jobs", 1, 16, ""),
+            ("custom_thumbnail_mib", "Thumbnail disk cache", 16, 131072, " MiB"),
+            ("custom_embedding_mib", "Grouping checkpoint cache", 16, 131072, " MiB"),
+        ):
+            spin = QSpinBox(self.custom_budget_group)
+            spin.setRange(minimum, maximum)
+            spin.setSuffix(suffix)
+            spin.setAccessibleName(label)
+            self.custom_budget_inputs[key] = spin
+            budget_form.addRow(label, spin)
+        budget_note = QLabel("ClusterLens queues work and pauses analysis at checkpoints when the managed budget is tight. System-enforced limits come from a separate OS resource scope.")
+        budget_note.setWordWrap(True)
+        budget_form.addRow(budget_note)
+        form.addRow(self.custom_budget_group)
         note = QLabel(
             "Auto prefers a compatible NVIDIA CUDA device and visibly falls back to CPU. "
             "Choosing CUDA explicitly never falls back silently."
@@ -805,6 +839,10 @@ class ProductionSettingsDialog(QDialog):
         actions = ResponsiveFlowLayout(self.model_actions, spacing=6)
         self.refresh_models_button = QPushButton("Refresh Models")
         self.install_model_button = QPushButton("Download / Install Selected")
+        self.import_siglip_button = QPushButton("Import local SigLIP cache")
+        self.import_siglip_button.setToolTip(
+            "Copy the pinned SigLIP snapshot from a local Hugging Face cache into ClusterLens managed storage. No network access is used."
+        )
         self.cancel_model_download_button = QPushButton("Cancel Download")
         self.delete_model_cache_button = QPushButton("Delete Cached Download")
         self.open_model_assets_button = QPushButton("Open Model Assets")
@@ -812,6 +850,7 @@ class ProductionSettingsDialog(QDialog):
         for button in (
             self.refresh_models_button,
             self.install_model_button,
+            self.import_siglip_button,
             self.cancel_model_download_button,
             self.delete_model_cache_button,
             self.open_model_assets_button,
@@ -904,6 +943,7 @@ class ProductionSettingsDialog(QDialog):
 
         self.refresh_models_button.clicked.connect(self.refresh_model_inventory)
         self.install_model_button.clicked.connect(self._download_selected_model)
+        self.import_siglip_button.clicked.connect(self._import_local_siglip_cache)
         self.cancel_model_download_button.clicked.connect(self.model_download_controller.cancel)
         self.delete_model_cache_button.clicked.connect(self._delete_selected_model_cache)
         self.open_model_assets_button.clicked.connect(lambda: self._open_path(self.runtime_layout.model_assets_dir))
@@ -1295,6 +1335,8 @@ class ProductionSettingsDialog(QDialog):
         self._set_combo_data(self.execution_mode, registry.get(self.settings_store, "runtime/preferred_mode", self.app_settings.preferred_execution_mode))
         self._set_combo_data(self.precision_mode, registry.get(self.settings_store, "runtime/precision", "auto"))
         self._set_combo_data(self.performance_profile, registry.get(self.settings_store, "performance/profile", self.app_settings.default_performance_profile))
+        for key in CUSTOM_BUDGET_KEYS:
+            self.custom_budget_inputs[key].setValue(int(registry.get(self.settings_store, f"performance/{key}")))
         self._set_combo_data(self.gpu_conflict_policy, registry.get(self.settings_store, "runtime/gpu_conflict_policy", "ask"))
         self.batch_size_cpu.setValue(int(registry.get(self.settings_store, "performance/batch_size_cpu", self.app_settings.batch_size_cpu)))
         self.batch_size_gpu.setValue(int(registry.get(self.settings_store, "performance/batch_size_gpu", self.app_settings.batch_size_gpu)))
@@ -1332,6 +1374,7 @@ class ProductionSettingsDialog(QDialog):
             "runtime/preferred_mode": str(self.execution_mode.currentData() or "auto"),
             "runtime/precision": str(self.precision_mode.currentData() or "auto"),
             "performance/profile": str(self.performance_profile.currentData() or "balanced"),
+            **{f"performance/{key}": control.value() for key, control in self.custom_budget_inputs.items()},
             "runtime/gpu_conflict_policy": str(self.gpu_conflict_policy.currentData() or "ask"),
             "runtime/allow_gpu_warmup": bool(self.gpu_warmup.isChecked()),
             "performance/keep_worker_warm": bool(self.keep_worker_warm.isChecked()),
@@ -1419,6 +1462,46 @@ class ProductionSettingsDialog(QDialog):
                 self.model_inventory_table.setItem(row, column, table_item)
         self.model_inventory_table.resizeRowsToContents()
         self._update_model_action_state()
+        if getattr(self, "_pending_model_action", ""):
+            QTimer.singleShot(0, self._run_pending_model_action)
+
+    def request_siglip_import(self) -> None:
+        """Start the explicit local-cache picker after this dialog is visible."""
+        QTimer.singleShot(0, self._import_local_siglip_cache)
+
+    def request_model_download(self, model_name: str) -> None:
+        """Select a named inventory row and open its normal download confirmation."""
+        self._pending_model_action = f"download:{str(model_name or '').strip().lower()}"
+        if self._model_inventory_job is None and self.model_inventory_table.rowCount() > 0:
+            QTimer.singleShot(0, self._run_pending_model_action)
+
+    def _run_pending_model_action(self) -> None:
+        action = str(getattr(self, "_pending_model_action", "") or "")
+        if not action:
+            return
+        if not self.isVisible():
+            self._pending_model_action = ""
+            return
+        if action.startswith("download:"):
+            model_name = action.split(":", 1)[1]
+            row = next(
+                (
+                    row
+                    for row in range(self.model_inventory_table.rowCount())
+                    if self.model_inventory_table.item(row, 0) is not None
+                    and str(self.model_inventory_table.item(row, 0).data(Qt.ItemDataRole.UserRole) or "") == model_name
+                ),
+                -1,
+            )
+            if row < 0:
+                if self._model_inventory_job is not None:
+                    return
+                self._pending_model_action = ""
+                self.model_status_label.setText(f"{model_label(model_name)} is not in the available model inventory.")
+                return
+            self._pending_model_action = ""
+            self.model_inventory_table.selectRow(row)
+            QTimer.singleShot(0, self._download_selected_model)
 
     def _selected_model_name(self) -> str | None:
         row = self.model_inventory_table.currentRow()
@@ -1444,6 +1527,7 @@ class ProductionSettingsDialog(QDialog):
         mutation_allowed = bool(self.can_clear_rebuildable_caches())
         self.refresh_models_button.setEnabled(not busy)
         self.install_model_button.setEnabled((not busy) and mutation_allowed and has_selection)
+        self.import_siglip_button.setEnabled((not busy) and mutation_allowed)
         self.cancel_model_download_button.setEnabled(self.model_download_controller.is_running())
         self.delete_model_cache_button.setEnabled((not busy) and mutation_allowed and has_selection)
         self.open_model_assets_button.setEnabled(not busy)
@@ -1461,11 +1545,14 @@ class ProductionSettingsDialog(QDialog):
         if not self.can_clear_rebuildable_caches():
             self.model_status_label.setText("Wait for the active production task before installing another model.")
             return
+        estimate = MODEL_DOWNLOAD_ESTIMATE_MIB.get(model_name)
+        download_size = f"Allow about {estimate:,} MiB for the pinned {model_label(model_name)} files.\n\n" if estimate else ""
         if not confirmBox(
             "Download selected model?",
             (
-                f"This will download and verify model files for {model_label(model_name)} into:\n"
+                f"ClusterLens will download and verify {model_label(model_name)} in the managed cache.\n"
                 f"{self.app_settings.cache_dir}\n\n"
+                f"{download_size}"
                 "The download is shared, cached, resumable, visible in Jobs, and cancellable.\n\n"
                 "Continue?"
             ),
@@ -1480,11 +1567,67 @@ class ProductionSettingsDialog(QDialog):
             self.model_status_label.setText("The model download could not start.")
         self._update_model_action_state()
 
-    def _on_model_download_progress(self, value: int, status: str) -> None:
-        progress_text = "" if int(value) < 0 else f" ({int(value)}%)"
-        self.model_status_label.setText(f"{status}{progress_text}")
+    def _import_local_siglip_cache(self) -> None:
+        """Import a pinned local SigLIP snapshot into managed model storage."""
+        if not self.can_clear_rebuildable_caches():
+            self.model_status_label.setText("Wait for active work before importing model files.")
+            return
+        source = QFileDialog.getExistingDirectory(
+            self,
+            "Choose Hugging Face hub, SigLIP model, or pinned snapshot folder",
+        )
+        if not source:
+            return
+        if not confirmBox(
+            "Import local SigLIP cache?",
+            (
+                "ClusterLens will verify the selected SigLIP snapshot offline, then copy about 780 MiB into the managed cache.\n"
+                f"{self.app_settings.cache_dir}\n\n"
+                "Import these files?"
+            ),
+            parent=self,
+        ):
+            return
+        self.model_status_label.setText("Importing and verifying the pinned local SigLIP snapshot…")
+        job = AsyncJob(
+            lambda progress, cancel_check: self.model_asset_service.import_local_huggingface_cache(
+                source,
+                "siglip",
+                progress_callback=progress,
+                cancel_check=cancel_check,
+            )
+        )
+        self._model_job = job
 
-    def _on_model_download_running_changed(self, _running: bool) -> None:
+        def _done(path: object) -> None:
+            self.model_status_label.setText(f"Pinned SigLIP snapshot imported and verified: {path}")
+            self.runtime_rescanned.emit()
+            self.refresh_model_inventory()
+
+        def _failed(message: str) -> None:
+            self.model_status_label.setText(f"Local SigLIP import failed: {message}")
+
+        job.completed.connect(_done)
+        job.failed.connect(_failed)
+        job.cancelled.connect(lambda: self.model_status_label.setText("SigLIP import cancelled; the active cache remains intact."))
+        self._start_settings_job(job, role="model", thread_attribute="_model_thread")
+        self._update_model_action_state()
+
+    def _on_model_download_progress(self, value: int, status: str) -> None:
+        self.model_status_label.setText(status)
+        bar = self.model_download_progress_bar
+        bar.setAccessibleDescription(status)
+        if value < 0:
+            bar.setRange(0, 0)
+        else:
+            bar.setRange(0, 100)
+            bar.setValue(min(100, value))
+
+    def _on_model_download_running_changed(self, running: bool) -> None:
+        if running:
+            self.model_download_progress_bar.setRange(0, 0)
+            self.model_download_progress_bar.setAccessibleDescription("Preparing model download.")
+        self.model_download_progress_row.setVisible(running)
         self._update_model_action_state()
         self._update_settings_cancel_state()
 
@@ -1706,6 +1849,10 @@ class ProductionSettingsDialog(QDialog):
         if self._model_actions_busy() or not self.can_clear_rebuildable_caches():
             self.face_model_status_label.setText("Wait for active production and model tasks before installing a face pack.")
             return
+        usage = (
+            "InsightFace licenses these Edge model weights for non-commercial research. "
+            "Verify your use is covered before installing.\n\n" if profile_id == "edge" else ""
+        )
         if not confirmBox(
             "Install face inference pack?",
             (
@@ -1713,7 +1860,8 @@ class ProductionSettingsDialog(QDialog):
                 f"Managed model directory: {self.face_model_installer.runtime_root()}\n"
                 f"Reusable download cache: {Path(self.app_settings.cache_dir) / 'face_model_downloads'}\n\n"
                 "Downloads are checksum-verified, resumable, deduplicated across ClusterLens processes, "
-                "visible in Jobs, and cancellable.\n\nContinue?"
+                "visible in Jobs, and cancellable.\n\n"
+                f"{usage}Continue?"
             ),
             parent=self,
         ):
@@ -1850,6 +1998,8 @@ class ProductionSettingsDialog(QDialog):
                 )
             else:
                 self.journal_status_label.setText("No recoverable file operations have been recorded yet.")
+            if getattr(self, "_recovery_operation_id", ""):
+                self.focus_recovery_operation(self._recovery_operation_id)
             self._update_journal_action_state()
 
         def _failed(message: str) -> None:
@@ -1859,6 +2009,20 @@ class ProductionSettingsDialog(QDialog):
         job.failed.connect(_failed)
         job.cancelled.connect(lambda: self.journal_status_label.setText("Recovery history refresh cancelled."))
         self._start_settings_job(job, role="journal_refresh", thread_attribute="_journal_refresh_thread")
+
+    def focus_recovery_operation(self, operation_id: str) -> None:
+        """Select a completed operation once the recovery journal has loaded."""
+        self._recovery_operation_id = operation_id
+        for row, entry in enumerate(getattr(self, "_journal_entries", ())):
+            if entry.get("operation_id") != operation_id:
+                continue
+            model = self.operation_journal_model
+            while row >= model.rowCount() and model.canFetchMore(QModelIndex()):
+                model.fetchMore(QModelIndex())
+            self.operation_journal_table.selectRow(row)
+            self.operation_journal_table.scrollTo(model.index(row, 0))
+            self._recovery_operation_id = ""
+            break
 
     def _selected_journal_entry(self) -> dict[str, object] | None:
         current = self.operation_journal_table.selectionModel().currentIndex()
@@ -2295,6 +2459,9 @@ class ProductionSettingsDialog(QDialog):
         self._update_runtime_action_state()
 
     def _apply_profile_preview(self, *, update_tuning: bool = True) -> None:
+        custom = self.performance_profile.currentData() == CUSTOM_PROFILE
+        self.custom_budget_group.setVisible(custom)
+        self.execution_mode.setEnabled(not custom)
         profile = select_performance_profile(str(self.performance_profile.currentData() or "balanced"), self.system_resources)
         if update_tuning:
             self.batch_size_cpu.setValue(profile.cpu_batch_size)

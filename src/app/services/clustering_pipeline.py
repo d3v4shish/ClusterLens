@@ -4,6 +4,9 @@ import inspect
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from math import isqrt
+
+import numpy as np
 
 from infra.logging_config import get_logger
 from infra.performance import select_performance_profile
@@ -30,10 +33,17 @@ def _prepare_matrix_with_info(
     *,
     pca_dim: int,
     similarity_mode: str,
+    performance_profile: str | None = None,
 ) -> tuple[object, PreparedMatrixInfo]:
     prepare_with_info = getattr(clustering_service, "prepare_matrix_with_info", None)
     if callable(prepare_with_info):
-        return prepare_with_info(embeddings, pca_dim=pca_dim, similarity_mode=similarity_mode)
+        kwargs = {"pca_dim": pca_dim, "similarity_mode": similarity_mode}
+        try:
+            if "performance_profile" in inspect.signature(prepare_with_info).parameters:
+                kwargs["performance_profile"] = performance_profile
+        except (TypeError, ValueError):
+            pass
+        return prepare_with_info(embeddings, **kwargs)
 
     prepared_matrix = clustering_service.prepare_matrix(
         embeddings,
@@ -101,6 +111,7 @@ class ClusteringRequest:
     generate_cluster_explanations: bool = True
     cluster_meaning_model: str = "auto"
     backend_options_by_backend: dict[str, dict[str, object]] = field(default_factory=dict)
+    automatic_grouping: bool = False
 
     def normalized_similarity_modes(self) -> list[str]:
         return normalize_similarity_modes(self.similarity_modes, self.similarity_mode)
@@ -152,14 +163,18 @@ class ClusteringPipelineService:
         models = [model for model in request.embedding_models if model]
         if not models:
             raise ValueError("Select at least one embedding model.")
+        small_machine = str(request.performance_profile or "").strip().lower() == "small_machine"
+        if small_machine and (models != ["fast_preview"] or not request.use_onnx):
+            raise ValueError("Small Machine grouping requires Fast Preview with ONNX enabled.")
         similarity_modes = request.normalized_similarity_modes()
+        outlier_policy = "basic_similarity" if request.automatic_grouping else request.outlier_policy
 
         metrics: dict[str, object] = {
             "embedding_models": ", ".join(models),
             "similarity_mode": similarity_modes[0],
             "similarity_modes": ", ".join(similarity_modes),
             "clustering_backends": ", ".join(backends),
-            "outlier_policy": request.outlier_policy,
+            "outlier_policy": outlier_policy,
             "use_onnx": request.use_onnx,
             "embedding_cache_lookup": "enabled" if request.use_embedding_cache_lookup else "disabled",
             "performance_profile": request.performance_profile,
@@ -170,6 +185,8 @@ class ClusteringPipelineService:
         performance_profile = select_performance_profile(request.performance_profile)
 
         scan_start = time.perf_counter()
+        if request.automatic_grouping and not request.source_paths:
+            raise ValueError("Choose at least two photos before grouping.")
         if request.source_paths:
             if progress_callback:
                 progress_callback(-1, f"Preparing {len(request.source_paths)} selected image(s)...")
@@ -215,7 +232,7 @@ class ClusteringPipelineService:
         metrics["source_scope"] = "working_set" if request.source_paths else "folder"
         if len(image_paths) < 2:
             raise ValueError("Need at least two images to cluster.")
-        if request.num_clusters > len(image_paths):
+        if not request.automatic_grouping and request.num_clusters > len(image_paths):
             raise ValueError("Cluster count cannot exceed image count.")
         if cancel_check and cancel_check():
             raise RunCancelled()
@@ -226,7 +243,7 @@ class ClusteringPipelineService:
             str(path): (int(mtime_ns), int(size))
             for path, mtime_ns, size in getattr(discovery, "fingerprints", ())
         }
-        cached_only = self._try_result_cache_only(
+        cached_only = None if request.automatic_grouping else self._try_result_cache_only(
             request,
             models=models,
             similarity_modes=similarity_modes,
@@ -275,6 +292,15 @@ class ClusteringPipelineService:
             if progress_callback:
                 progress_callback(0, f"Embedding {model_name} ({model_index}/{len(models)})")
 
+            if small_machine:
+                model_manager = getattr(self.embedding_service, "model_manager", None)
+                static_signature = getattr(model_manager, "static_signature", None)
+                if callable(static_signature) and not static_signature(model_name, True):
+                    raise RuntimeError(
+                        "Small Machine grouping requires an installed Fast Preview ONNX model asset. "
+                        "Install that asset, then run Group photos again."
+                    )
+
             embed_start = time.perf_counter()
             embed_kwargs = {
                 "use_onnx": request.use_onnx,
@@ -288,22 +314,44 @@ class ClusteringPipelineService:
                 embed_parameters = {}
             if "cancel_check" in embed_parameters:
                 embed_kwargs["cancel_check"] = cancel_check
+            if "performance_profile" in embed_parameters or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in embed_parameters.values()
+            ):
+                embed_kwargs["performance_profile"] = request.performance_profile
             ordered_embeddings, embed_metrics = self.embedding_service.embed_paths(
                 image_paths,
                 model_name,
                 **embed_kwargs,
             )
+            if small_machine and (
+                str(embed_metrics.get("embedding_backend", "")).lower() not in {"onnx", "cache"}
+                or "cpu" not in str(embed_metrics.get("onnx_provider", "")).lower()
+            ):
+                raise RuntimeError(
+                    "Small Machine grouping requires an active CPU ONNX session for Fast Preview. "
+                    "Install or select the Fast Preview ONNX model asset and CPU ONNX Runtime."
+                )
             embed_elapsed_s = round(time.perf_counter() - embed_start, 3)
             total_embedding_stage_s += embed_elapsed_s
             metrics[f"embedding_time_s[{model_name}]"] = embed_elapsed_s
             usable_count = len(ordered_embeddings)
-            if usable_count < 2:
+            if usable_count < 2 and not request.automatic_grouping:
                 raise ValueError("Need at least two readable images to cluster. Some files may be corrupted/unreadable.")
-            if request.num_clusters > usable_count:
+            if not request.automatic_grouping and request.num_clusters > usable_count:
                 raise ValueError(f"Cluster count {request.num_clusters} exceeds readable image count {usable_count}.")
 
             cache_hits += int(embed_metrics.get("cache_hits", 0) or 0)
             cache_misses += int(embed_metrics.get("cache_misses", 0) or 0)
+            metrics["skipped_decode"] = max(
+                int(metrics.get("skipped_decode", 0) or 0),
+                int(embed_metrics.get("skipped_decode", 0) or 0),
+            )
+            metrics["skipped_oversize"] = max(
+                int(metrics.get("skipped_oversize", 0) or 0),
+                int(embed_metrics.get("skipped_oversize", 0) or 0),
+            )
+            num_clusters = max(1, min(12, isqrt(usable_count))) if request.automatic_grouping else request.num_clusters
             model_load_time_s += float(embed_metrics.get("model_load_time_s", 0.0) or 0.0)
             if not model_device:
                 model_device = str(embed_metrics.get("model_device", ""))
@@ -325,6 +373,17 @@ class ClusteringPipelineService:
             oom_backoff_used = oom_backoff_used or bool(embed_metrics.get("oom_backoff"))
 
             paths_by_index = [image_path for image_path, _ in ordered_embeddings]
+            if request.automatic_grouping and usable_count < 2:
+                clusters = {-1: paths_by_index} if usable_count else {}
+                for mode in similarity_modes:
+                    for backend in backends:
+                        key = self._comparison_key(model_name, mode, backend)
+                        result.clusters_by_key[key] = clusters
+                        self._merge_membership(
+                            result.membership_by_image, key, clusters,
+                            model_name=model_name, similarity_mode=mode, backend=backend,
+                        )
+                continue
             embedding_signature = self._embedding_signature(model_name, request.use_onnx)
             cache_plan: dict[str, dict[str, tuple[dict[int, list[str]], dict[str, object]]]] = {}
             any_backend_compute = False
@@ -338,8 +397,8 @@ class ClusteringPipelineService:
                         embedding_model=model_name,
                         similarity_mode=similarity_mode,
                         clustering_backend=backend,
-                        num_clusters=request.num_clusters,
-                        outlier_policy=request.outlier_policy,
+                        num_clusters=num_clusters,
+                        outlier_policy=outlier_policy,
                         use_onnx=request.use_onnx,
                         embedding_signature=embedding_signature,
                         similarity_space_version=SIMILARITY_SPACE_VERSION,
@@ -361,7 +420,7 @@ class ClusteringPipelineService:
                 cache_plan[similarity_mode] = cached_by_backend
                 any_backend_compute = any_backend_compute or bool(backends_to_compute)
 
-            if any_backend_compute:
+            if any_backend_compute or small_machine:
                 persist_start = time.perf_counter()
                 ensure_index_kwargs: dict[str, object] = {}
                 try:
@@ -384,6 +443,10 @@ class ClusteringPipelineService:
                 metrics[f"index_persist_time_s[{model_name}]"] = index_persist_time_s
                 metrics[f"index_reused[{model_name}]"] = index_reused
                 metrics.update({f"{key}[{model_name}]": value for key, value in index_paths.items()})
+                if small_machine:
+                    # The durable index is now authoritative for this run. Release
+                    # the per-image Python list before preparing/clustering.
+                    del ordered_embeddings
             else:
                 metrics[f"index_persist_time_s[{model_name}]"] = 0.0
                 metrics[f"index_reused[{model_name}]"] = True
@@ -412,6 +475,8 @@ class ClusteringPipelineService:
                     backend_metrics["result_cache_hit"] = True
                     backend_metrics["backend_wall_time_s"] = 0.0
                     backend_metrics["backend_compute_time_s"] = 0.0
+                    backend_metrics["skipped_decode"] = int(embed_metrics.get("skipped_decode", 0) or 0)
+                    backend_metrics["skipped_oversize"] = int(embed_metrics.get("skipped_oversize", 0) or 0)
                     clusters = self._clusters_to_indices(clustered_images, index_by_path)
                     return key, backend, clustered_images, clusters, backend_metrics, True, 0.0
 
@@ -419,9 +484,9 @@ class ClusteringPipelineService:
                 cluster_start = time.perf_counter()
                 clusters, cluster_metrics = self.clustering_service.cluster_prepared(
                     prepared_matrix,
-                    request.num_clusters,
+                    num_clusters,
                     backend=backend,
-                    outlier_policy=request.outlier_policy,
+                    outlier_policy=outlier_policy,
                     performance_profile=request.performance_profile,
                     backend_options=backend_options,
                 )
@@ -433,6 +498,8 @@ class ClusteringPipelineService:
                 backend_metrics.setdefault("backend_options", backend_options)
                 backend_metrics.update(_prepared_info_metrics(prepared_info))
                 backend_metrics["result_cache_hit"] = False
+                backend_metrics["skipped_decode"] = int(embed_metrics.get("skipped_decode", 0) or 0)
+                backend_metrics["skipped_oversize"] = int(embed_metrics.get("skipped_oversize", 0) or 0)
 
                 clustered_images = {
                     cluster_id: [paths_by_index[index] for index in indices]
@@ -446,8 +513,8 @@ class ClusteringPipelineService:
                         embedding_model=model_name,
                         similarity_mode=similarity_mode,
                         clustering_backend=backend,
-                        num_clusters=request.num_clusters,
-                        outlier_policy=request.outlier_policy,
+                        num_clusters=num_clusters,
+                        outlier_policy=outlier_policy,
                         use_onnx=request.use_onnx,
                         embedding_signature=embedding_signature,
                         similarity_space_version=SIMILARITY_SPACE_VERSION,
@@ -471,11 +538,20 @@ class ClusteringPipelineService:
             completed_mode_backends = 0
             for similarity_mode in similarity_modes:
                 prepare_start = time.perf_counter()
+                if small_machine:
+                    # Read the durable snapshot from disk with mmap so clustering does
+                    # not retain a second full copy of all image vectors in Python.
+                    embedding_source = np.load(
+                        index_paths["vector_path"], mmap_mode="r", allow_pickle=False
+                    )
+                else:
+                    embedding_source = [embedding for _, embedding in ordered_embeddings]
                 prepared_matrix, prepared_info = _prepare_matrix_with_info(
                     self.clustering_service,
-                    [embedding for _, embedding in ordered_embeddings],
+                    embedding_source,
                     pca_dim=50,
                     similarity_mode=similarity_mode,
+                    performance_profile=request.performance_profile,
                 )
                 prepared_matrix_time_s = round(time.perf_counter() - prepare_start, 3)
                 model_prepare_time_s += prepared_matrix_time_s
@@ -697,6 +773,14 @@ class ClusteringPipelineService:
             backend_metrics["similarity_mode"] = similarity_mode
             backend_metrics["backend"] = backend
             backend_metrics.setdefault("backend_options", request.backend_options(backend))
+            metrics["skipped_decode"] = max(
+                int(metrics.get("skipped_decode", 0) or 0),
+                int(cached_metrics.get("skipped_decode", 0) or 0),
+            )
+            metrics["skipped_oversize"] = max(
+                int(metrics.get("skipped_oversize", 0) or 0),
+                int(cached_metrics.get("skipped_oversize", 0) or 0),
+            )
             result.clusters_by_key[key] = clustered_images
             result.metrics_by_key[key] = backend_metrics
             backend_hit_flags[key] = True

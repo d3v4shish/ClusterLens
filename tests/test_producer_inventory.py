@@ -23,6 +23,11 @@ BOUNDED_INTERNAL_THREAD_STARTS = {
     ("src/ui/gallery_pane.py", "_ensure_loader"),
     ("src/ui/search_pane.py", "_start_face_tile_loader_threads"),
 }
+# The one outstanding read-only probe must detect unavailable sources even
+# when every scheduled work slot is waiting on those sources.
+BOUNDED_ASYNC_STARTS = {
+    ("apps/pyqt_production/app.py", "_check_photo_folder_availability"),
+}
 
 WORKER_FUNCTION_NAMES = {"_run", "_write", "_read_preview"}
 QWIDGET_GETTERS = {
@@ -113,7 +118,7 @@ def test_every_production_async_job_starts_only_inside_an_admitted_launcher() ->
     violations: list[str] = []
     for relative_path in COORDINATED_ASYNC_PRODUCERS:
         for lineno, owner in _inventory(relative_path).async_starts:
-            if owner != "_launch":
+            if owner != "_launch" and (relative_path, owner) not in BOUNDED_ASYNC_STARTS:
                 violations.append(f"{relative_path}:{lineno} starts in {owner}")
     assert violations == []
 

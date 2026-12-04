@@ -168,7 +168,9 @@ class ModelDownloadService:
                         progress_callback(start_progress, f"Another process completed {self._label(item)}; using cache")
                     continue
                 if progress_callback:
-                    progress_callback(start_progress, f"Downloading {self._label(item)}")
+                    # The model libraries own the transfer and can reuse cached files.
+                    # Show activity until this model's completion is verified.
+                    progress_callback(-1, f"Downloading {self._label(item)}")
                 self._load_and_verify(item)
                 raise_if_cancelled(cancel_check)
                 downloaded.append(item.key)

@@ -64,7 +64,9 @@ class DuplicateReviewService:
         kinds: Iterable[str] = ("exact", "near", "burst"),
         progress_callback: Callable[[int, str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        embedding_coverage_callback: Callable[[int, int], None] | None = None,
     ) -> list[DuplicateGroup]:
+        """Build review groups and optionally report available cached embeddings."""
         requested_kinds = self._normalize_kinds(kinds)
         assets = self._all_assets(root_ids, scope_paths=scope_paths)
         if not assets:
@@ -82,6 +84,8 @@ class DuplicateReviewService:
         vectors: dict[str, np.ndarray] = {}
         if "near" in requested_kinds or "burst" in requested_kinds:
             vectors = self._vectors_for_paths(paths, embedding_model, cancel_check=cancel_check)
+            if embedding_coverage_callback is not None:
+                embedding_coverage_callback(len(vectors), len(paths))
 
         if "near" in requested_kinds:
             if progress_callback:

@@ -3,8 +3,10 @@ from __future__ import annotations
 import os
 from unittest.mock import patch
 
-from PyQt6.QtCore import QItemSelectionModel, Qt
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QItemSelectionModel, QObject, QRect, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QImage, QPainter
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QStyleOptionViewItem
 
 from ui.sectioned_gallery import GallerySection, SectionedGalleryModel
 
@@ -61,13 +63,24 @@ def test_sectioned_gallery_expands_and_collapses_every_group() -> None:
 
 def test_sectioned_gallery_exposes_header_and_photo_roles() -> None:
     model = SectionedGalleryModel()
-    model.set_sections([GallerySection("group", ("/photo.jpg",), title="Photo group")])
+    model.set_sections(
+        [
+            GallerySection(
+                "group",
+                ("/photo.jpg",),
+                title="Photo group",
+                description="Manual group note.",
+                tags=("travel", "coast"),
+            )
+        ]
+    )
     header = model.index(0, 0)
     photo = model.index(1, 0)
 
     assert model.data(header, model.HeaderRole).section_id == "group"
     assert model.data(photo, model.PathRole) == "/photo.jpg"
     assert model.flags(header) == Qt.ItemFlag.ItemIsEnabled
+    assert model.data(header, Qt.ItemDataRole.ToolTipRole) == "Manual group note.\nTags: travel, coast"
 
 
 def test_sectioned_gallery_nested_headers_keep_only_the_latest_month_open() -> None:
@@ -138,6 +151,162 @@ def test_expanding_a_group_queues_its_thumbnails_without_waiting_for_layout() ->
     assert queued == [paths[:48]]
     gallery.close()
     app.processEvents()
+
+
+def test_group_bar_routes_description_for_one_checked_cluster_only() -> None:
+    app = QApplication.instance() or QApplication([])
+    from ui.sectioned_gallery import SectionedGallery
+
+    gallery = SectionedGallery(compact_toolbar=True)
+    gallery.set_sections(
+        [
+            GallerySection("cluster:cosine:7", ("/a.jpg", "/b.jpg")),
+            GallerySection("cluster:cosine:8", ("/c.jpg",)),
+        ]
+    )
+    requested: list[tuple[str, list[str]]] = []
+    gallery.describe_group_requested.connect(lambda key, paths: requested.append((key, paths)))
+
+    gallery._toggle_checked_section("cluster:cosine:7")
+    assert gallery.describe_group_action.isVisible()
+    assert gallery.group_tag.text() == "Tag group"
+    gallery.show()
+    app.processEvents()
+    gallery.organize_button.setFocus(Qt.FocusReason.OtherFocusReason)
+    QTest.keyClick(gallery.organize_button, Qt.Key.Key_Tab)
+    app.processEvents()
+    assert app.focusWidget() is gallery.group_inspect
+    QTest.keyClick(gallery.group_inspect, Qt.Key.Key_Tab)
+    assert app.focusWidget() is gallery.group_tag
+    QTest.keyClick(gallery.group_tag, Qt.Key.Key_Tab)
+    assert app.focusWidget() is gallery.group_actions
+    gallery.describe_group_action.trigger()
+    assert requested == [("cosine:7", ["/a.jpg", "/b.jpg"])]
+
+    gallery._toggle_checked_section("cluster:cosine:8")
+    assert not gallery.describe_group_action.isVisible()
+    gallery.close()
+    app.processEvents()
+
+
+def _assert_table_row_geometry(gallery) -> None:
+    table = gallery.table
+    model = table.model()
+    option = QStyleOptionViewItem()
+    option.initFrom(table)
+    for row in range(model.rowCount()):
+        index = model.index(row, 0)
+        expected = table.itemDelegate().sizeHint(option, index).height()
+        assert table.rowHeight(row) == expected
+        span = model.columnCount() if index.data(model.HeaderRole) is not None else 1
+        assert table.columnSpan(row, 0) == span
+
+
+def test_sectioned_gallery_updates_header_and_photo_row_geometry_after_resets() -> None:
+    app = QApplication.instance() or QApplication([])
+    from ui.sectioned_gallery import SectionedGallery
+
+    gallery = SectionedGallery()
+    try:
+        with patch.object(gallery, "_queue_paths"), patch.object(gallery, "_queue_visible_loads"):
+            gallery.resize(1000, 620)
+            gallery.show()
+            app.processEvents()
+            columns = gallery.table.model().columnCount()
+            first = GallerySection("first", tuple(f"/a{index}.png" for index in range(columns * 3)))
+            second = GallerySection("second", ("/b.png",))
+            gallery.set_sections([first, second])
+            app.processEvents()
+            _assert_table_row_geometry(gallery)
+
+            gallery.collapse_all_sections()
+            app.processEvents()
+            _assert_table_row_geometry(gallery)
+            gallery.expand_all_sections()
+            app.processEvents()
+            _assert_table_row_geometry(gallery)
+
+            gallery._toggle_collapsed_section("first")
+            app.processEvents()
+            _assert_table_row_geometry(gallery)
+            gallery._toggle_collapsed_section("first")
+            app.processEvents()
+            _assert_table_row_geometry(gallery)
+
+            row_count = gallery.table.model().rowCount()
+            gallery.set_sections([second, first])
+            app.processEvents()
+            assert gallery.table.model().rowCount() == row_count
+            _assert_table_row_geometry(gallery)
+
+            gallery.resize(720, 620)
+            app.processEvents()
+            _assert_table_row_geometry(gallery)
+            gallery.set_view_preferences(thumbnail_size=120, cache_size=64)
+            app.processEvents()
+            _assert_table_row_geometry(gallery)
+    finally:
+        gallery.close()
+        app.processEvents()
+
+
+def test_sectioned_photo_delegate_keeps_painting_inside_short_cell() -> None:
+    app = QApplication.instance() or QApplication([])
+    from ui.sectioned_gallery import SectionedGallery
+
+    gallery = SectionedGallery()
+    try:
+        path = "/portrait.png"
+        model = gallery.table.model()
+        model.set_sections([GallerySection("test", (path,))])
+        image = QImage(64, 160, QImage.Format.Format_RGB32)
+        image.fill(QColor("red"))
+        model.set_image(path, image)
+        model.set_label(path, "Portrait")
+        option = QStyleOptionViewItem()
+        option.initFrom(gallery.table)
+        option.rect = QRect(15, 18, 100, 84)
+        canvas = QImage(130, 300, QImage.Format.Format_RGB32)
+        background = QColor("magenta")
+        canvas.fill(background)
+
+        painter = QPainter(canvas)
+        try:
+            gallery.table.itemDelegate().paint(painter, option, model.index(1, 0))
+        finally:
+            painter.end()
+
+        assert canvas.pixelColor(option.rect.center()) != background
+        assert all(
+            canvas.pixelColor(x, y) == background
+            for y in range(canvas.height())
+            for x in range(canvas.width())
+            if not option.rect.contains(x, y)
+        )
+    finally:
+        gallery.close()
+        app.processEvents()
+
+
+def test_compact_gallery_preserves_outcome_during_thumbnail_progress() -> None:
+    app = QApplication.instance() or QApplication([])
+    from ui.sectioned_gallery import SectionedGallery
+
+    gallery = SectionedGallery(compact_toolbar=True)
+    try:
+        gallery.set_status("2 photo groups")
+        gallery.set_organize_status("Grouping photos…")
+        gallery._begin_viewport_task(1, "/photo.jpg", "thumbnail")
+        assert gallery.status_label.toolTip() == "Grouping photos…"
+        assert not gallery.progress_bar.isHidden()
+        assert gallery.progress_bar.toolTip() == "Loading thumbnails 0/1 visible"
+        gallery._complete_viewport_task(1, "/photo.jpg", "thumbnail")
+        assert gallery.progress_bar.isHidden()
+        gallery.set_organize_status("")
+        assert gallery.status_label.toolTip() == "2 photo groups"
+    finally:
+        gallery.close()
+        app.processEvents()
 
 
 def test_sectioned_gallery_requests_lazy_face_tools_before_opening_editor() -> None:
@@ -255,6 +424,7 @@ def test_large_section_resize_prepares_reflow_off_the_ui_thread() -> None:
         assert expected_columns != old_columns
         assert gallery._section_prepare_job is not None
         _wait_for(lambda: gallery._model.columnCount() == expected_columns)
+        _assert_table_row_geometry(gallery)
         _wait_for(
             lambda: selected_path
             in {
@@ -298,8 +468,11 @@ def test_photos_gallery_opens_inspector_with_face_region_editing_when_index_is_r
     gallery._model.set_sections([GallerySection("group", ("/a.jpg", "/b.jpg"))])
     captured: dict[str, object] = {}
 
-    class _Dialog:
+    class _Dialog(QObject):
+        metadata_changed = pyqtSignal(list)
+
         def __init__(self, **kwargs) -> None:
+            super().__init__()
             captured.update(kwargs)
 
         def exec(self) -> int:

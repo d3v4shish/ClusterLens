@@ -28,6 +28,18 @@ class _Assets:
         return model_name in self.available
 
 
+def test_cpu_policy_does_not_run_gpu_detection(monkeypatch):
+    from infra.runtime import RuntimeCapabilityService
+
+    runtime = RuntimeCapabilityService()
+
+    def unexpected_detection(**_kwargs):
+        raise AssertionError("A CPU request must skip general GPU detection")
+
+    monkeypatch.setattr(runtime, "detect", unexpected_detection)
+    assert runtime.select_policy("cpu", refresh=True).effective_mode == "cpu"
+
+
 def test_startup_readiness_reports_missing_local_models_without_downloading() -> None:
     report = inspect_startup_readiness(
         _Runtime(ExecutionPolicy(preferred_mode="cpu", effective_mode="cpu")),
@@ -40,7 +52,7 @@ def test_startup_readiness_reports_missing_local_models_without_downloading() ->
     )
 
     assert not report.clustering_ready
-    assert "clip" in report.clustering_message
+    assert "CLIP" in report.clustering_message
     assert not report.face_ready
     assert "FaceNet" in report.face_message
 

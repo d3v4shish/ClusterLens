@@ -1224,6 +1224,7 @@ class UiSmokeTests(unittest.TestCase):
             backend="hdbscan",
             backend_options=None,
             folder_prefix="",
+            scope_roots=None,
             candidate_paths=None,
             face_refs=None,
             include_tiny_faces=True,
@@ -1252,6 +1253,7 @@ class UiSmokeTests(unittest.TestCase):
             outlier_policy="isolate",
             backend_options_by_backend=None,
             folder_prefix="",
+            scope_roots=None,
             candidate_paths=None,
             face_refs=None,
             include_tiny_faces=True,
@@ -1264,6 +1266,7 @@ class UiSmokeTests(unittest.TestCase):
                     "outlier_policy": str(outlier_policy),
                     "backend_options_by_backend": dict(backend_options_by_backend or {}),
                     "folder_prefix": str(folder_prefix),
+                    "scope_roots": tuple(scope_roots or ()),
                     "candidate_paths": candidate_paths,
                     "face_refs": face_refs,
                     "include_tiny_faces": bool(include_tiny_faces),
@@ -2125,6 +2128,301 @@ class UiSmokeTests(unittest.TestCase):
         self.assertIn("Copied 2 path(s)", pane.status_label.text())
         pane.close()
 
+    def test_people_workspace_never_shows_overflow_buttons_as_windows(self):
+        pane = SearchPane(enabled_tabs=["Face Library", "Face Search"], external_results=False)
+        try:
+            pane.show()
+            pane.set_people_workspace_active(False)
+            APP.processEvents()
+            overflow = {action.text(): button for action, button in pane._detected_more_actions}
+            self.assertFalse(
+                [label for label, button in overflow.items() if button.isWindow() and button.isVisible()]
+            )
+            pane._set_guided_face_review_presentation(True)
+            pane._end_guided_face_review()
+            for button in overflow.values():
+                self.assertIs(button.parentWidget(), pane.face_detected_faces_panel)
+                self.assertTrue(button.isHidden())
+            action = next(action for action in pane.face_detected_actions_menu.actions() if action.text() == "Open Inspector")
+            button = overflow["Open Inspector"]
+            clicked = []
+            button.clicked.connect(lambda: clicked.append(True))
+            button.setEnabled(True)
+            action.setEnabled(True)
+            with patch.object(pane, "_selected_detected_face_tiles", return_value=[]):
+                action.trigger()
+            self.assertEqual([True], clicked)
+        finally:
+            pane.close()
+
+    def test_guided_people_review_groups_saved_unnamed_faces_across_active_roots(self):
+        records = [
+            self._face_record("/root-a/one.jpg", 0),
+            self._face_record("/root-b/two.jpg", 0),
+            self._face_record("/root-b/three.jpg", 0),
+            self._face_record("/root-b/named.jpg", 0, person_name="Alice"),
+            self._face_record("/outside/not-selected.jpg", 0),
+        ]
+        service = self._FakeFaceLibraryService(records=records)
+        load_calls = []
+        service.load_all_records = lambda *, folder_prefix="", scope_roots=None, candidate_paths=None, **_kwargs: (
+            load_calls.append((folder_prefix, tuple(scope_roots or ()), tuple(candidate_paths or ()))) or [
+                record for record in records
+                if record.image_path.startswith(("/root-a/", "/root-b/"))
+                and (not candidate_paths or record.image_path in candidate_paths)
+            ]
+        )
+        members = [
+            FaceClusterMember(record.image_path, record.face_index, record.face_bbox, record.face_confidence, "", "clean")
+            for record in records[:2]
+        ]
+        noise = [
+            FaceClusterMember(records[2].image_path, records[2].face_index, records[2].face_bbox, records[2].face_confidence, "", "clean")
+        ]
+        cluster_calls = []
+
+        def compare(**kwargs):
+            cluster_calls.append(kwargs)
+            return FaceClusteringComparisonResult(
+                clusters_by_key={kwargs["backends"][0]: {0: members, -1: noise}},
+                membership_by_face_ref={},
+                metrics_by_key={},
+                explanations_by_key={},
+                identity_suggestions_by_key={},
+            )
+
+        service.cluster_faces_compare = compare
+        pane = SearchPane(
+            enabled_tabs=["Face Library", "Face Search"],
+            external_results=False,
+            face_service_global=service,
+            face_service_session=service,
+        )
+        roots = ("/root-a", "/root-b")
+        pane.current_scope_roots_provider = lambda: roots
+        pane.current_directory_provider = lambda: "/root-a"
+        sidebar_was_hidden = pane.sidebar_panel.isHidden()
+        nested_tabbar_was_hidden = pane.face_review_results_tabs.tabBar().isHidden()
+        pane.face_detected_label_filter_combo.blockSignals(True)
+        pane.face_detected_label_filter_combo.setCurrentIndex(
+            pane.face_detected_label_filter_combo.findData("unlabeled")
+        )
+        pane.face_detected_label_filter_combo.blockSignals(False)
+
+        def run_immediately(_label, run, on_completed):
+            on_completed(run(lambda *_args: None, lambda: False))
+            return None
+
+        pane._start_job = run_immediately  # type: ignore[method-assign]
+        try:
+            pane.start_guided_face_review()
+            self.assertEqual([("", roots, ())], load_calls)
+            self.assertEqual(roots, tuple(cluster_calls[-1]["scope_roots"]))
+            self.assertEqual(
+                [
+                    (("/root-a/one.jpg", 0), ("/root-b/two.jpg", 0)),
+                    (("/root-b/three.jpg", 0),),
+                ],
+                pane._guided_face_review_queue,
+            )
+            self.assertNotIn(("/root-b/named.jpg", 0), pane._guided_face_review_unlabelled_refs)
+            self.assertNotIn(("/outside/not-selected.jpg", 0), pane._guided_face_review_unlabelled_refs)
+            self.assertTrue(pane._guided_face_review_active)
+            self.assertTrue(pane.sidebar_panel.isHidden())
+            self.assertFalse(pane.face_review_results_tabs.tabBar().isVisible())
+            self.assertIn("Group 1 of 2 · 2 faces · Deselect mismatches before naming.", pane.guided_review_summary.text())
+            self.assertEqual("Skip group", pane.guided_skip_button.text())
+
+            prompted = []
+            pane._prompt_for_face_identity_name = lambda **_kwargs: prompted.append(True) or "Wrong"  # type: ignore[method-assign]
+            pane._selected_detected_face_indexed_refs = lambda: [("/outside/not-selected.jpg", 0)]  # type: ignore[method-assign]
+            pane._name_guided_review_group()
+            self.assertEqual([], prompted)
+            self.assertEqual([], service.label_indexed_faces_calls)
+            pane._selected_detected_face_indexed_refs = lambda: list(pane._selected_detected_face_tiles())  # type: ignore[method-assign]
+
+            pane._guided_review_position = 0
+            original_group = pane._guided_face_review_queue[0]
+            pane._select_detected_grouped_refs({original_group[0]})
+            self.assertEqual([original_group[0]], pane._selected_detected_face_indexed_refs())
+            self.assertTrue(pane.guided_name_button.isEnabled())
+            pane._prompt_for_face_identity_name = lambda **_kwargs: "Alice"  # type: ignore[method-assign]
+            saved = {}
+
+            def capture_guided_save(face_refs, **kwargs):
+                saved["refs"] = tuple(face_refs)
+                saved["only_unlabeled"] = kwargs["only_unlabeled"]
+                kwargs["on_saved"](SimpleNamespace(
+                    affected_refs=(original_group[0],),
+                    skipped_refs=(),
+                    undo_token="guided-fixture-token",
+                ))
+
+            pane._save_face_refs_name = capture_guided_save  # type: ignore[method-assign]
+            pane._name_guided_review_group()
+            self.assertEqual((original_group[0],), saved["refs"])
+            self.assertTrue(saved["only_unlabeled"])
+            self.assertEqual((original_group[1],), pane._guided_face_review_queue[0])
+            self.assertEqual(0, pane._guided_face_review_position)
+            self.assertIn("Face 1 of 2", pane.guided_review_summary.text())
+
+            service.undo_last_local_face_names = lambda *, expected_token=None: (
+                1 if expected_token in {"guided-fixture-token", "guided-full-token"} else 0
+            )
+            pane._invalidate_face_data = lambda **_kwargs: None  # type: ignore[method-assign]
+            pane._undo_guided_review_name()
+            APP.processEvents()
+            self.assertEqual(original_group, pane._guided_face_review_queue[0])
+            self.assertEqual(0, pane._guided_face_review_position)
+            self.assertFalse(pane._guided_face_review_undo_token)
+
+            pane._select_detected_grouped_refs(set(original_group))
+
+            def capture_full_group_save(face_refs, **kwargs):
+                kwargs["on_saved"](SimpleNamespace(
+                    affected_refs=tuple(face_refs),
+                    skipped_refs=(),
+                    undo_token="guided-full-token",
+                ))
+
+            pane._save_face_refs_name = capture_full_group_save  # type: ignore[method-assign]
+            pane._name_guided_review_group()
+            self.assertEqual(1, pane._guided_face_review_position)
+            self.assertEqual(0, pane._guided_face_review_last_named_position)
+            self.assertTrue(pane._guided_face_review_undo_token)
+            pane._undo_guided_review_name()
+            APP.processEvents()
+            self.assertEqual(0, pane._guided_face_review_position)
+            self.assertEqual(original_group, pane._guided_face_review_queue[0])
+            self.assertFalse(pane._guided_face_review_undo_token)
+
+            selected = pane._selected_detected_face_indexed_refs()
+            self.assertEqual(list(pane._guided_face_review_queue[0]), selected)
+            pane._skip_guided_review_group()
+            self.assertEqual(1, pane._guided_face_review_position)
+            self.assertEqual([("/root-b/three.jpg", 0)], pane._selected_detected_face_indexed_refs())
+            self.assertIn("Face 2 of 2", pane.guided_review_summary.text())
+            self.assertEqual("Skip face", pane.guided_skip_button.text())
+
+            prior_undo = ("prior-token", 0, "Prior name", original_group)
+            pane._guided_face_review_undo_token = prior_undo[0]
+            pane._guided_face_review_last_named_position = prior_undo[1]
+            pane._guided_face_review_last_named_name = prior_undo[2]
+            pane._guided_face_review_last_named_refs = (original_group[0],)
+            pane._guided_face_review_last_group_refs = original_group
+            self.assertEqual(
+                pane.guided_undo_button.isEnabled(),
+                pane._guided_options_actions[0][0].isEnabled(),
+            )
+            pending_save = {}
+
+            def defer_guided_save(_refs, **kwargs):
+                pending_save["callback"] = kwargs["on_saved"]
+
+            pane._save_face_refs_name = defer_guided_save  # type: ignore[method-assign]
+            pane._prompt_for_face_identity_name = lambda **_kwargs: "Late edit"  # type: ignore[method-assign]
+            pane._name_guided_review_group()
+            self.assertEqual(prior_undo[0], pane._guided_face_review_undo_token)
+            pane._skip_guided_review_group()
+            pending_save["callback"](SimpleNamespace(
+                affected_refs=(("/root-b/three.jpg", 0),),
+                skipped_refs=(),
+                undo_token="late-token",
+            ))
+            self.assertEqual(prior_undo[0], pane._guided_face_review_undo_token)
+            self.assertEqual(prior_undo[2], pane._guided_face_review_last_named_name)
+
+            skipped_item = (("/root-b/three.jpg", 0),)
+            next_item = (("/root-b/named.jpg", 0),)
+            pane._guided_face_review_queue = [skipped_item, next_item]
+            pane._guided_face_review_unlabelled_refs = {ref for item in pane._guided_face_review_queue for ref in item}
+            pane._guided_face_review_position = 0
+            pane._guided_face_review_last_group_refs = original_group
+            pane._advance_guided_face_review(
+                SimpleNamespace(affected_refs=(), skipped_refs=skipped_item, undo_token=""),
+                skipped_item,
+                expected_scope=pane._guided_face_review_scope,
+                expected_position=0,
+                expected_group=skipped_item,
+                person_name="Uncommitted",
+            )
+            self.assertEqual(prior_undo[0], pane._guided_face_review_undo_token)
+            self.assertEqual(prior_undo[2], pane._guided_face_review_last_named_name)
+
+            def fail_grouping(**_kwargs):
+                raise RuntimeError("fixture grouping failure")
+
+            service.cluster_faces_compare = fail_grouping
+            pane._launch_guided_face_review_grouping()
+            self.assertEqual(
+                [(("/root-a/one.jpg", 0),), (("/root-b/two.jpg", 0),), (("/root-b/three.jpg", 0),)],
+                pane._guided_face_review_queue,
+            )
+            self.assertIn("Continuing with individual faces", pane.status_label.text())
+
+            roots = ("/root-b",)
+            pane._select_guided_face_review_item()
+            self.assertFalse(pane._guided_face_review_active)
+            self.assertEqual(sidebar_was_hidden, pane.sidebar_panel.isHidden())
+            self.assertEqual(nested_tabbar_was_hidden, pane.face_review_results_tabs.tabBar().isHidden())
+        finally:
+            pane.close()
+
+    def test_small_machine_guided_review_loads_next_sql_page_after_current_batch(self):
+        records = [
+            self._face_record("/root/a.jpg", 0),
+            self._face_record("/root/b.jpg", 0),
+            self._face_record("/root/c.jpg", 0),
+        ]
+        service = self._FakeFaceLibraryService(records=records)
+        service.small_machine_profile = True
+        load_calls = []
+
+        def load_page(**kwargs):
+            load_calls.append(kwargs)
+            after_ref = kwargs.get("after_ref")
+            remaining = [
+                record for record in records
+                if after_ref is None or (record.image_path, record.face_index) > after_ref
+            ]
+            return remaining[:kwargs["limit"]]
+
+        service.load_all_records = load_page
+        service.cluster_faces_compare = lambda **_kwargs: FaceClusteringComparisonResult(
+            clusters_by_key={}, membership_by_face_ref={}, metrics_by_key={},
+            explanations_by_key={}, identity_suggestions_by_key={},
+        )
+        pane = SearchPane(
+            enabled_tabs=["Face Library", "Face Search"],
+            external_results=False,
+            face_service_global=service,
+            face_service_session=service,
+        )
+        pane.current_scope_roots_provider = lambda: ("/root",)
+        pane.current_directory_provider = lambda: "/root"
+
+        def run_immediately(_label, run, on_completed):
+            on_completed(run(lambda *_args: None, lambda: False))
+            return None
+
+        pane._start_job = run_immediately  # type: ignore[method-assign]
+        try:
+            with patch("ui.search_pane.SMALL_MACHINE_FACE_REVIEW_MAX_FACES", 2):
+                pane.start_guided_face_review()
+                self.assertEqual(3, load_calls[0]["limit"])
+                self.assertTrue(load_calls[0]["unlabeled_only"])
+                self.assertEqual(2, len(pane._guided_face_review_unlabelled_refs))
+                self.assertTrue(pane._guided_face_review_has_more)
+
+                pane._guided_face_review_position = len(pane._guided_face_review_queue)
+                pane._select_guided_face_review_item()
+
+            self.assertEqual(2, len(load_calls))
+            self.assertEqual(("/root/b.jpg", 0), load_calls[1]["after_ref"])
+            self.assertEqual({("/root/c.jpg", 0)}, pane._guided_face_review_unlabelled_refs)
+        finally:
+            pane.close()
+
     def test_cluster_pane_late_hide_event_ignores_deleted_hover_popup(self):
         pane = ClusterPane()
         try:
@@ -2261,7 +2559,7 @@ class UiSmokeTests(unittest.TestCase):
             with patch(
                 "ui.gallery_pane.QFileDialog.getExistingDirectory",
                 return_value=str(sidecar_dir),
-            ), patch("ui.gallery_pane.infoBox"), patch.object(pane, "_start_action_job", side_effect=_run_sync):
+            ), patch("ui.gallery_pane.infoBox"), patch("ui.gallery_pane.confirmBox", return_value=True), patch.object(pane, "_start_action_job", side_effect=_run_sync):
                 pane.slotExportMetadataSidecars()
 
             self.assertTrue(sidecar_path.exists())
@@ -2272,7 +2570,7 @@ class UiSmokeTests(unittest.TestCase):
             with patch(
                 "ui.gallery_pane.QFileDialog.getOpenFileNames",
                 return_value=([str(sidecar_path)], "ClusterLens Sidecars (*.clusterlens.json *.json)"),
-            ), patch("ui.gallery_pane.infoBox"), patch.object(pane, "_start_action_job", side_effect=_run_sync):
+            ), patch("ui.gallery_pane.infoBox"), patch("ui.gallery_pane.confirmBox", return_value=True), patch.object(pane, "_start_action_job", side_effect=_run_sync):
                 pane.slotImportMetadataSidecars()
 
             self.assertEqual(("family",), tag_service.load_tags_for_paths([image_key], import_missing_exif=False)[image_key])
@@ -3644,7 +3942,7 @@ class UiSmokeTests(unittest.TestCase):
             self.assertEqual(before, pane.active_roots)
             self.assertIn("/managed/clusterlens", pane.data_home_label.text())
             self.assertIn("Indexes and recovery data", pane.data_home_label.text())
-            pane.data_home_button.click()
+            pane.storage_action.trigger()
             self.assertEqual([True], requested)
         finally:
             pane.close()
@@ -4439,6 +4737,8 @@ class UiSmokeTests(unittest.TestCase):
             )
             self.assertGreaterEqual(self._list_view_count(pane.face_results_groups_list), 2)
             self.assertIn("saved face library", pane._face_album_summary_text.lower())
+            self.assertIn("2 matching groups", pane.face_results_context_label.text())
+            self.assertTrue(pane.face_photo_filter.isHidden())
             self.assertEqual(
                 {"named", "unlabeled"},
                 {group.group_kind for group in pane._face_album_groups},
@@ -4766,11 +5066,10 @@ class UiSmokeTests(unittest.TestCase):
             self.assertEqual(str(nested), pane.selected_directory)
             self.assertEqual("Browse: trip", pane.selected_folder_label.text())
             self.assertIn(str(nested), pane.selected_folder_label.toolTip())
-            self.assertIsInstance(pane.draft_actions.layout(), ResponsiveFlowLayout)
-            self.assertGreater(
-                pane.draft_actions.layout().heightForWidth(140),
-                pane.draft_actions.layout().heightForWidth(700),
-            )
+            flow = pane.draft_actions.layout()
+            self.assertIsInstance(flow, ResponsiveFlowLayout)
+            widths = [flow.itemAt(index).sizeHint().width() for index in range(flow.count())]
+            self.assertGreater(flow.heightForWidth(max(widths)), flow.heightForWidth(sum(widths) + flow.spacing()))
             self.assertEqual(str(nested), pane.file_model.filePath(pane.file_tree.currentIndex()))
             self.assertTrue(pane.file_tree.isExpanded(parent_index))
             pane.close()
@@ -5224,7 +5523,9 @@ class UiSmokeTests(unittest.TestCase):
         index_actions = pane.face_find_fields_grid.itemAtPosition(index_actions_row, index_actions_column).widget()
         self.assertIsNotNone(index_actions)
         self.assertIn(pane.face_index_button, index_actions.findChildren(QPushButton))
-        self.assertIn(pane.face_reindex_button, index_actions.findChildren(QPushButton))
+        self.assertNotIn(pane.face_reindex_button, index_actions.findChildren(QPushButton))
+        self.assertNotEqual(-1, pane.face_manage_options_panel.layout().indexOf(pane.face_reindex_button))
+        self.assertIs(pane.face_reindex_button.parentWidget(), pane.face_manage_options_panel)
         search_row = 4 if pane._face_search_layout_mode == "wide" else 5
         self.assertIs(pane.face_find_fields_grid.itemAtPosition(search_row, 0).widget(), pane.face_search_button)
         self.assertIs(pane.face_find_name_fields_grid.itemAtPosition(0, 1).widget(), pane.face_find_name_button)
@@ -6481,6 +6782,100 @@ class UiSmokeTests(unittest.TestCase):
             )
             self.assertEqual(3, pane.face_detected_faces_model.rowCount())
             self.assertIn("/photos/reject.jpg", list(pane.results_gallery.images))
+        finally:
+            pane.close()
+
+    def test_face_review_guides_unscanned_photos_and_unnamed_faces(self):
+        pane = SearchPane(enabled_tabs=["Face Library"], external_results=False)
+        unscanned = FaceFolderReviewImage(
+            image_path="/photos/new.jpg",
+            review_status="not_scanned",
+            visible_faces=(),
+            total_face_count=0,
+            hidden_face_count=0,
+            image_width=100,
+            image_height=100,
+        )
+        unnamed_face = self._face_record("/photos/face.jpg", 0, person_name="")
+        unnamed = FaceFolderReviewImage(
+            image_path="/photos/face.jpg",
+            review_status="detected",
+            visible_faces=(unnamed_face,),
+            total_face_count=1,
+            hidden_face_count=0,
+            image_width=100,
+            image_height=100,
+        )
+        try:
+            summary = pane._face_review_summary_text(
+                [unscanned, unnamed], folder="/photos", include_tiny_faces=False
+            )
+            self.assertIn("Detect Faces to find people in 1 unscanned photo.", summary)
+            self.assertIn("Review & Name to name or skip 1 unnamed face.", summary)
+        finally:
+            pane.close()
+
+    def test_reindex_is_in_manage_when_identity_route_exists(self):
+        pane = SearchPane(enabled_tabs=["Face Library", "Face Search", "Identities"], external_results=False)
+        try:
+            self.assertIs(pane.face_reindex_button.parentWidget(), pane.face_identity_management_body)
+            self.assertIn(
+                pane.face_reindex_button,
+                pane.face_identity_management_body.findChildren(QPushButton),
+            )
+            self.assertNotIn(
+                pane.face_reindex_button,
+                pane.face_index_actions_widget.findChildren(QPushButton),
+            )
+        finally:
+            pane.close()
+
+    def test_detect_resumes_same_scope_after_face_models_become_ready(self):
+        pane = SearchPane(enabled_tabs=["Face Library"], external_results=False)
+        pane.set_people_workspace_active(True)
+        pane.face_folder_path.setText("/photos")
+        pane._explicit_review_scope_paths = ("/photos/a.jpg", "/photos/b.jpg")
+        pane._require_face_action_eligibility = lambda _action: True
+        pane._ensure_face_models_ready = lambda _action: False
+        pane._active_face_mode_ready_state = lambda: (False, "Face models are missing")
+        resumed: list[str] = []
+        pane.set_startup_readiness(False, "Checking face models…")
+        self.assertFalse(pane.face_scan_button.isEnabled())
+        pane.set_startup_readiness(False, "Face models are missing")
+        self.assertTrue(pane.face_scan_button.isEnabled())
+        pane._scan_face_folder()
+        self.assertEqual(("/photos/a.jpg", "/photos/b.jpg"), pane._pending_face_scan["explicit_paths"])
+        pane._scan_face_folder = lambda: resumed.append("same target")
+        try:
+            with patch("ui.search_pane.QTimer.singleShot", side_effect=lambda _delay, callback: callback()):
+                pane.set_startup_readiness(True, "Face models ready")
+            self.assertEqual(["same target"], resumed)
+            self.assertIsNone(pane._pending_face_scan)
+
+            pane._pending_face_scan = {
+                "directory": "/photos",
+                "scope_roots": ("/photos",),
+                "explicit_paths": ("/photos/a.jpg", "/photos/b.jpg"),
+            }
+            pane._explicit_review_scope_paths = ("/photos/changed.jpg",)
+            with patch("ui.search_pane.QTimer.singleShot", side_effect=lambda _delay, callback: callback()):
+                pane._resume_pending_face_scan_if_ready()
+            self.assertEqual(["same target"], resumed)
+            self.assertIsNone(pane._pending_face_scan)
+            self.assertIn("target changed", pane.status_label.text())
+
+            pane._explicit_review_scope_paths = ("/photos/a.jpg", "/photos/b.jpg")
+            pane._pending_face_scan = {
+                "directory": "/photos",
+                "scope_roots": ("/photos",),
+                "explicit_paths": ("/photos/a.jpg", "/photos/b.jpg"),
+            }
+            pane._pending_face_scan_waiting_for_settings_result = True
+            pane._resume_pending_face_scan_if_ready()
+            self.assertEqual(["same target"], resumed)
+            pane.finish_face_model_settings(allow_resume=False)
+            self.assertIsNone(pane._pending_face_scan)
+
         finally:
             pane.close()
 
@@ -11637,6 +12032,48 @@ class UiSmokeTests(unittest.TestCase):
         self.assertEqual([], pane._retained_async_refs)
         pane.close()
 
+    def test_photo_inspector_explains_metadata_and_face_save_destinations(self):
+        dialog = PhotoInspectorDialog(image_paths=[], start_index=0)
+        try:
+            self.assertIn(".clusterlens.json sidecar", dialog.metadata_storage_note.text())
+            self.assertEqual("Save edits beside photo", dialog.metadata_save_button.text())
+            self.assertEqual("Write to original…", dialog.metadata_embed_button.text())
+            self.assertIn("photo file", dialog.metadata_storage_note.text())
+            self.assertIn("People library", dialog.face_storage_note.text())
+            self.assertIn("Write names to photos", dialog.face_storage_note.text())
+        finally:
+            dialog.close()
+
+    def test_gallery_open_photos_uses_shared_inspector_and_respects_read_only(self):
+        pane = GalleryPane()
+        pane.images = ["/current/source-a.jpg", "/current/source-b.jpg"]
+        pane.model.set_images(pane.images)
+        pane.list_view.verticalScrollBar().setRange(0, 100)
+        pane.list_view.verticalScrollBar().setValue(37)
+        pane.list_view.setCurrentIndex(pane.model.index(1, 0))
+        selected_path = pane.list_view.currentIndex().data(pane.model.PathRole)
+        scroll_position = pane.list_view.verticalScrollBar().value()
+        pane.read_only_mode = True
+        context_provider = lambda path: {"source": path}
+        with patch("ui.gallery_pane.PhotoInspectorDialog") as inspector_factory:
+            pane.open_photos(
+                ["/photos/a.jpg", "/photos/a.jpg", "/photos/b.jpg"],
+                context_provider,
+                focus_path="/photos/b.jpg",
+            )
+        kwargs = inspector_factory.call_args.kwargs
+        self.assertEqual(["/photos/a.jpg", "/photos/b.jpg"], kwargs["image_paths"])
+        self.assertEqual(1, kwargs["start_index"])
+        self.assertIs(context_provider, kwargs["context_provider"])
+        self.assertFalse(kwargs["allow_face_edit"])
+        self.assertFalse(kwargs["allow_metadata_edit"])
+        self.assertFalse(kwargs["allow_file_rename"])
+        inspector_factory.return_value.exec.assert_called_once()
+        self.assertEqual(["/current/source-a.jpg", "/current/source-b.jpg"], pane.images)
+        self.assertEqual(selected_path, pane.list_view.currentIndex().data(pane.model.PathRole))
+        self.assertEqual(scroll_position, pane.list_view.verticalScrollBar().value())
+        pane.close()
+
     def test_photo_inspector_shutdown_jobs_cancels_active_and_preview_threads(self):
         dialog = PhotoInspectorDialog(image_paths=[], start_index=0)
         active_job = self._FakeAsyncJob()
@@ -11794,7 +12231,7 @@ class UiSmokeTests(unittest.TestCase):
                 APP.processEvents()
 
                 self.assertEqual(
-                    ["Info", "People", "Metadata", "EXIF"],
+                    ["Info", "People", "Metadata", "Details"],
                     [dialog.inspector_tabs.tabText(index) for index in range(dialog.inspector_tabs.count())],
                 )
                 self.assertTrue(dialog.metadata_summary_label.isVisible())

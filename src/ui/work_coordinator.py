@@ -148,6 +148,12 @@ class WorkCoordinator(QObject):
         self._queued: dict[int, _QueuedWork] = {}
         self._running: dict[int, _QueuedWork] = {}
 
+    def set_capacities(self, *, cpu: int, io: int) -> None:
+        """Apply new scheduling limits without preempting running work."""
+        self.cpu_capacity = max(1, int(cpu))
+        self.io_capacity = max(1, int(io))
+        self._schedule()
+
     def _emit_safely(self, signal_name: str, *args) -> None:
         try:
             getattr(self, signal_name).emit(*args)
@@ -306,6 +312,28 @@ class WorkCoordinator(QObject):
         self.job_manager.update(job_id, text="Cancellation requested at the next safe checkpoint")
         if running.cancel is not None:
             running.cancel()
+
+    def cancel_for_unavailable_sources(self, roots: tuple[str, ...], *, skip_job_id: int | None = None) -> None:
+        """Cancel work whose declared source paths intersect an unavailable root."""
+        scopes = _normalize_source_scopes(roots)
+        jobs = (*self._queued.values(), *self._running.values())
+        queued = []
+        running = []
+        for work in jobs:
+            spec = work.spec
+            sources = spec.source_reads + spec.source_writes + spec.source_locks
+            if work.job_id != skip_job_id and self._scope_sets_overlap(scopes, sources):
+                if self._queued.pop(work.job_id, None) is not None:
+                    queued.append(work.job_id)
+                else:
+                    running.append(work.job_id)
+        for job_id in queued:
+            self.job_manager.finish(job_id, status="cancelled", error="A selected source folder is unavailable.")
+            self._emit_safely("job_finished", job_id, "cancelled")
+        for job_id in running:
+            self.cancel(job_id)
+        if queued:
+            self._schedule()
 
     def resolve_gpu_conflict(self, job_id: int, choice: GpuConflictChoice, *, remember: bool = False) -> None:
         work = self._queued.get(int(job_id))
